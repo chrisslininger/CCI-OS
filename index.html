@@ -848,7 +848,7 @@ async function loadLiveData(){
     DATA.people=(pplRes.data||[]).map(p=>{
       const progress={};
       (p.person_cert_progress||[]).forEach(cp=>{ const k=Object.keys(DATA.reqIndex).find(kk=>DATA.reqIndex[kk]===cp.requirement_id); if(k) progress[k]={completed:cp.completed,date:cp.completed_date,approver:cp.approved_by_name}; });
-      return {...p, dbid:p.id, roles:(p.person_roles||[]).map(r=>({role_key:r.role_key,committee_id:r.committee_id,instructor_level:r.instructor_level})), certifications:(p.person_certifications||[]).map(c=>({technique:c.technique,level:c.level,cert_date:c.cert_date,certified_by:c.certified_by})), progress};
+      return {...p, dbid:p.id, roles:(p.person_roles||[]).map(r=>({role_key:r.role_key,committee_id:r.committee_id,instructor_level:r.instructor_level})), certifications:(p.person_certifications||[]).map(c=>({technique:c.technique,level:c.level,cert_date:c.cert_date,certified_by:c.certified_by,certificate_number:c.certificate_number,grandfathered:c.grandfathered})), progress};
     });
   }catch(e){ console.warn("directory load skipped:",e); DATA.people=DATA.people||[]; }
 }
@@ -1832,6 +1832,9 @@ function addOrgCanvasNode(){ const cv=$("orgcanvas"); const x=Math.round((cv?cv.
 // ================= DIRECTORY =================
 let DIRQ="", DIRCOM="", MEMBERTAB="all";
 function certChip(p){ const t=personTopCert(p); if(!t.level||t.rank===0) return ""; const m={student:"gold",level_1:"info",level_2:"ok",board_certification:"ok",certified:"ok"}; return `<span class="pill ${m[t.level]||'info'}">${CERT_LEVEL_LABEL[t.level]||t.level}</span>`; }
+function certDateUS(d){ if(!d) return ""; const m=String(d).match(/^(\d{4})-(\d{2})-(\d{2})/); if(m) return (+m[2])+"/"+(+m[3])+"/"+m[1]; const dt=new Date(d); return isNaN(dt)?String(d):(dt.getMonth()+1)+"/"+dt.getDate()+"/"+dt.getFullYear(); }
+function grandfatherCert(p){ return (p&&p.certifications||[]).find(c=>c.grandfathered); }
+function grandfatherLine(p){ const c=grandfatherCert(p); if(!c) return ""; return `<div class="s" style="color:var(--gold2);font-size:12px;margin-top:2px;">Grandfathered on ${certDateUS(c.cert_date)||"2/25/2016"}${c.certificate_number?` · Certificate #${c.certificate_number}`:""}</div>`; }
 function canManageMembers(){ return CTX.role==="executive_director"||CTX.role==="board_member"||((CTX.role==="committee_chair"||CTX.role==="committee_cochair")&&isMembershipCommittee()); }
 // Permanent rule: a current board member ALWAYS has active membership (complimentary during their term)
 function isActiveBoardMember(p){ return boardRecordsForPerson(p).some(b=>b.status==="active") || (p.roles||[]).some(r=>r.role_key==="board_member"); }
@@ -2293,6 +2296,7 @@ function certPersonBlock(p){
   return `<div class="glass pad" style="margin-bottom:14px;">
     <h3 class="ch"><span><a class="namelink" onclick="openContact('${p.id}')">${p.first_name} ${p.last_name}${p.credentials?", "+p.credentials:""}</a> &nbsp;${certChip(p)}${p.cert_interest?' <span class="pill gold">Interest</span>':''}</span>
       <span style="display:flex;gap:8px;align-items:center;">${p.target_cert_level?`<span class="pill gold">Working toward ${CERT_LABEL[p.target_cert_level]}</span>`:""}${canManageCert()?`<button class="btn ghost" style="padding:5px 12px;font-size:12px;" onclick="openCertManage('${p.id}')">⋯ Override</button>`:""}</span></h3>
+    ${grandfatherLine(p)}
     ${body}
     ${certActions(p)}</div>`;
 }
@@ -2491,7 +2495,7 @@ function openContact(pid){
   const membComp=isActiveBoardMember(p);
   const membership = row("Status",MEMB_STATUS[membStatus(p)]+(membComp?' <span class="pill ok" style="font-size:10px;">Board — complimentary</span>':""))+row("Member since",p.member_since)+row("Expires",p.membership_expires||(membComp?"While serving on the board":""));
   const certList=(p.certifications&&p.certifications.length)?p.certifications:(((p.cert_level&&p.cert_level!=="none"))?[{technique:"Advanced Orthogonal",level:p.cert_level,cert_date:p.cert_date,certified_by:p.certified_by}]:[]);
-  const certHtml=certList.map(c=>`<div class="drow"><span class="dlab">${c.technique}</span><span class="dval">${CERT_LEVEL_LABEL[c.level]||c.level||""}${c.cert_date?" · "+c.cert_date:""}${c.certified_by?" · "+c.certified_by:""}</span></div>`).join("")+(p.target_cert_level?`<div class="drow"><span class="dlab">Working toward</span><span class="dval">${CERT_LABEL[p.target_cert_level]}</span></div>`:"");
+  const certHtml=certList.map(c=>{ const detail=c.grandfathered?`Grandfathered on ${certDateUS(c.cert_date)||"2/25/2016"}${c.certificate_number?` · Certificate #${c.certificate_number}`:""}`:`${c.cert_date?" · "+c.cert_date:""}${c.certified_by?" · "+c.certified_by:""}`.replace(/^ · /,""); return `<div class="drow"><span class="dlab">${c.technique}</span><span class="dval">${CERT_LEVEL_LABEL[c.level]||c.level||""}${detail?" · "+detail:""}</span></div>`; }).join("")+(p.target_cert_level?`<div class="drow"><span class="dlab">Working toward</span><span class="dval">${CERT_LABEL[p.target_cert_level]}</span></div>`:"");
   let prog="";
   if(p.target_cert_level){
     const reqs=reqsForTarget(p.target_cert_level,p.cert_level);

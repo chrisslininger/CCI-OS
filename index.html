@@ -33,16 +33,19 @@
   .topbar{position:sticky;top:0;z-index:20;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--line);
     background:linear-gradient(180deg,rgba(12,20,32,0.88),rgba(12,20,32,0.55));}
   body.light .topbar{background:linear-gradient(180deg,rgba(240,246,252,0.9),rgba(240,246,252,0.6));}
-  .logorow{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px 26px 0;}
-  .crest{height:56px;width:56px;border-radius:14px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:20px;letter-spacing:.02em;
-    background:linear-gradient(135deg,var(--deep),var(--cyan));color:#fff;box-shadow:var(--glow);margin-bottom:10px;}
+  .topbar-inner{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 26px;}
+  .brand{display:flex;align-items:center;gap:13px;min-width:0;}
+  .crest{height:46px;width:46px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px;letter-spacing:.02em;flex-shrink:0;
+    background:linear-gradient(135deg,var(--deep),var(--cyan));color:#fff;box-shadow:var(--glow);}
+  .brandname{font-size:19px;font-weight:700;letter-spacing:.01em;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
   .title{font-size:19px;font-weight:700;letter-spacing:.01em;}
-  .tag{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--cyan);font-weight:700;width:100%;max-width:520px;text-align:center;border-top:1px solid var(--line);padding:12px 0;margin-top:12px;}
-  .themebtn{position:absolute;right:26px;top:22px;display:flex;align-items:center;gap:8px;padding:8px 13px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--text2);cursor:pointer;font-size:12px;font-family:inherit;}
+  .tag{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--cyan);font-weight:700;text-align:center;}
+  .topactions{display:flex;align-items:center;gap:10px;flex-shrink:0;}
+  .themebtn{display:flex;align-items:center;gap:8px;padding:9px 13px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--text2);cursor:pointer;font-size:13px;font-family:inherit;}
   .themebtn:hover{border-color:var(--cyan);color:var(--text);}
-  .who{position:absolute;left:26px;top:20px;font-size:12px;color:var(--muted);max-width:230px;line-height:1.4;}
-  .who b{color:var(--text2);font-weight:600;}
-  .nav{display:flex;align-items:center;justify-content:center;gap:5px;padding:14px 26px 16px;flex-wrap:wrap;}
+  .hamburger{display:none;align-items:center;justify-content:center;width:44px;height:40px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--text);cursor:pointer;font-size:19px;line-height:1;}
+  .hamburger:hover{border-color:var(--cyan);}
+  .nav{display:flex;align-items:center;justify-content:flex-start;gap:5px;padding:0 26px 14px;flex-wrap:wrap;}
   .navi{display:flex;align-items:center;gap:9px;padding:9px 16px;border-radius:10px;cursor:pointer;color:var(--text2);font-size:13px;border:1px solid transparent;transition:all .12s;white-space:nowrap;}
   .navi:hover{background:rgba(90,167,200,0.08);color:var(--text);}
   .navi.on{background:linear-gradient(135deg,rgba(46,79,158,0.35),rgba(90,167,200,0.15));color:#fff;border-color:var(--line2);box-shadow:var(--glow);}
@@ -190,7 +193,7 @@
   <div class="glass">
     <div class="hd">
       <div class="crest">CCI</div>
-      <div class="title">CranioCervical Institute</div>
+      <div class="title">Craniocervical Institute</div>
       <div style="font-size:12px;color:var(--muted);margin-top:4px;">Operating System · CCI OS</div>
     </div>
     <div class="pad">
@@ -207,14 +210,16 @@
 <!-- ================= APP ================= -->
 <div id="app" class="hidden">
   <div class="topbar">
-    <div class="logorow" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
-      <div id="profileBox" class="profilebox" style="min-width:150px;"></div>
-      <div class="brandcenter" style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:180px;">
+    <div class="topbar-inner">
+      <div class="brand">
         <div class="crest">CCI</div>
-        <div class="title" style="margin-top:4px;">CranioCervical Institute</div>
-        <div class="tag">Operating System</div>
+        <div class="brandname">Craniocervical Institute</div>
       </div>
-      <button class="themebtn" onclick="toggleTheme()" style="min-width:100px;">◐ <span id="thememode">Dark</span></button>
+      <div class="topactions">
+        <div id="profileBox" class="profilebox"></div>
+        <button class="themebtn" onclick="toggleTheme()" aria-label="Toggle light or dark mode"><span class="tico">◐</span><span class="lbl" id="thememode">Dark</span></button>
+        <button class="hamburger" onclick="toggleNavOverlay(event)" aria-label="Open menu">☰</button>
+      </div>
     </div>
     <div id="nav" class="nav"></div>
   </div>
@@ -887,7 +892,7 @@ function renderWho(){
   const box=$("profileBox"); if(!box) return;
   const nm=CTX.name||roleLabel(CTX.role)||"User";
   const rl=roleLabel(CTX.role)+(CTX.role==="committee_chair"&&CTX.committee_name?" · "+CTX.committee_name:"");
-  box.innerHTML=`<div class="pfwrap"><button class="pfbtn" onclick="toggleProfileMenu(event)"><span class="pfav">${initials(nm)}</span><span class="pfmeta"><b>${nm}</b><small>${rl}</small></span></button>
+  box.innerHTML=`<div class="pfwrap"><button class="pfbtn" onclick="toggleProfileMenu(event)"><span class="pfav"><span class="pfinit">${initials(nm)}</span><svg class="pfhead" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12.4a3.5 3.5 0 100-7 3.5 3.5 0 000 7zm0 1.7c-3.1 0-6.8 1.55-6.8 4.5V20.5h13.6V18.6c0-2.95-3.7-4.5-6.8-4.5z"/></svg></span><span class="pfmeta"><b>${nm}</b><small>${rl}</small></span></button>
     <div class="pfmenu hidden" id="pfmenu"><div class="pfmi" onclick="openProfileEdit();closeProfileMenu()">✎ Edit profile</div><div class="pfmi" onclick="signOut()">⇽ Sign out</div></div></div>`;
 }
 function toggleProfileMenu(e){ if(e) e.stopPropagation(); const m=$("pfmenu"); if(m) m.classList.toggle("hidden"); }
@@ -911,39 +916,55 @@ async function saveProfile(){
   closeModal();
 }
 function injectNavStyle(){ if($("nav-dd-style"))return; const st=document.createElement("style"); st.id="nav-dd-style";
-  st.textContent=`#nav{position:relative;}
-  .navbtn{display:inline-flex;align-items:center;gap:9px;background:var(--panel,#0f1a30);border:1px solid var(--line2,#2a3c60);color:var(--text,#e8eefb);border-radius:11px;padding:12px 20px;font-size:16px;font-weight:600;cursor:pointer;transition:.15s;}
-  .navbtn:hover{border-color:var(--cyan,#5aa7c8);}
-  .navmenu{position:absolute;top:calc(100% + 8px);left:0;z-index:200;background:var(--panel,#0f1a30);border:1px solid var(--line2,#2a3c60);border-radius:14px;padding:8px;min-width:280px;box-shadow:0 16px 40px rgba(0,0,0,.55);max-height:74vh;overflow:auto;display:grid;gap:3px;}
-  .navmenu.hidden{display:none;}
-  .navmenu .navi{padding:12px 16px;border-radius:9px;cursor:pointer;font-size:15.5px;display:flex;justify-content:space-between;align-items:center;color:var(--text2,#c7d5e6);}
-  .navmenu .navi:hover{background:rgba(255,255,255,.06);}
-  .navmenu .navi.on{background:rgba(90,167,200,.18);color:var(--cyan2,#7dd3fc);}
+  st.textContent=`
   .profilebox{position:relative;}
   .pfbtn{display:flex;align-items:center;gap:9px;background:transparent;border:1px solid var(--line2,#2a3c60);border-radius:12px;padding:5px 12px 5px 5px;cursor:pointer;color:var(--text,#e8eefb);}
   .pfbtn:hover{border-color:var(--cyan,#5aa7c8);}
-  .pfav{width:34px;height:34px;border-radius:50%;background:linear-gradient(140deg,var(--cyan,#5aa7c8),#3f6fb0);color:#04121e;font-weight:800;font-size:13px;display:flex;align-items:center;justify-content:center;flex-shrink:0;}
+  .pfav{position:relative;width:34px;height:34px;border-radius:50%;background:linear-gradient(140deg,var(--cyan,#5aa7c8),#3f6fb0);color:#04121e;font-weight:800;font-size:13px;display:flex;align-items:center;justify-content:center;flex-shrink:0;}
+  .pfhead{display:none;width:21px;height:21px;fill:#04121e;}
   .pfmeta{display:flex;flex-direction:column;line-height:1.15;text-align:left;}
   .pfmeta b{font-size:13px;} .pfmeta small{font-size:11px;color:var(--muted,#8fa6bd);}
-  .pfmenu{position:absolute;top:calc(100% + 6px);left:0;z-index:200;background:var(--panel,#0f1a30);border:1px solid var(--line2,#2a3c60);border-radius:12px;padding:6px;min-width:180px;box-shadow:0 14px 34px rgba(0,0,0,.55);}
+  .pfmenu{position:absolute;top:calc(100% + 6px);right:0;z-index:300;background:var(--panel,#0f1a30);border:1px solid var(--line2,#2a3c60);border-radius:12px;padding:6px;min-width:190px;box-shadow:0 14px 34px rgba(0,0,0,.55);}
   .pfmenu.hidden{display:none;}
-  .pfmi{padding:9px 12px;border-radius:8px;cursor:pointer;font-size:13px;color:var(--text2,#c7d5e6);}
-  .pfmi:hover{background:rgba(255,255,255,.06);}`;
+  .pfmi{padding:11px 14px;border-radius:8px;cursor:pointer;font-size:14px;color:var(--text2,#c7d5e6);}
+  .pfmi:hover{background:rgba(255,255,255,.06);}
+  .navoverlay{position:fixed;inset:0;z-index:500;display:flex;flex-direction:column;background:#0c1420;}
+  body.light .navoverlay{background:#eef4fa;}
+  .navoverlay.hidden{display:none;}
+  .navoverlay-head{display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--line);}
+  .navoverlay-brand{display:flex;align-items:center;gap:11px;font-size:16px;font-weight:700;color:var(--text);}
+  .ovclose{background:transparent;border:1px solid var(--line2,#2a3c60);border-radius:10px;color:var(--text);font-size:16px;padding:8px 15px;cursor:pointer;line-height:1;}
+  .ovclose:hover{border-color:var(--cyan,#5aa7c8);}
+  .navoverlay-list{display:flex;flex-direction:column;gap:6px;padding:16px;overflow:auto;}
+  .navoverlay .navi{font-size:18px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;justify-content:space-between;}
+  @media(max-width:820px){
+    .nav{display:none;}
+    .hamburger{display:inline-flex;}
+    .themebtn .lbl{display:none;}
+    .themebtn{padding:9px 12px;font-size:16px;}
+    .pfmeta{display:none;}
+    .pfbtn{padding:5px;}
+    .pfav .pfinit{display:none;}
+    .pfav .pfhead{display:block;}
+    .brandname{font-size:16px;}
+    .topbar-inner{padding:12px 16px;}
+  }`;
   document.head.appendChild(st);
 }
 function buildNav(){
   injectNavStyle();
   const tabs=tabsFor();
-  const items=tabs.map(t=>{ let badge=""; if(t==="oversight"){ const missing=missingCount(); if(missing>0) badge=`<span class="alert">${missing}</span>`; } return `<div class="navi" data-tab="${t}" onclick="showPage('${t}');closeNavMenu()">${TAB_LABEL[t]}${badge}</div>`; }).join("");
-  $("nav").innerHTML=`<button class="navbtn" onclick="toggleNavMenu(event)">☰ <span id="navcur">Menu</span> <span style="opacity:.55;font-size:11px;">▾</span></button><div class="navmenu hidden" id="navmenu">${items}</div>`;
+  const items=(big)=>tabs.map(t=>{ let badge=""; if(t==="oversight"){ const missing=missingCount(); if(missing>0) badge=`<span class="alert">${missing}</span>`; } return `<div class="navi${big?' big':''}" data-tab="${t}" onclick="showPage('${t}');closeNavOverlay()">${TAB_LABEL[t]}${badge}</div>`; }).join("");
+  $("nav").innerHTML=items(false);
+  let ov=$("navoverlay");
+  if(!ov){ ov=document.createElement("div"); ov.id="navoverlay"; ov.className="navoverlay hidden"; document.body.appendChild(ov); }
+  ov.innerHTML=`<div class="navoverlay-head"><div class="navoverlay-brand"><div class="crest" style="height:36px;width:36px;font-size:14px;">CCI</div>Craniocervical Institute</div><button class="ovclose" onclick="closeNavOverlay()" aria-label="Close menu">✕</button></div><div class="navoverlay-list">${items(true)}</div>`;
 }
-function toggleNavMenu(e){ if(e) e.stopPropagation(); const m=$("navmenu"); if(m) m.classList.toggle("hidden"); }
-function closeNavMenu(){ const m=$("navmenu"); if(m) m.classList.add("hidden"); }
-document.addEventListener("click",e=>{ const n=$("nav"); if(n && !n.contains(e.target)) closeNavMenu(); });
+function toggleNavOverlay(e){ if(e) e.stopPropagation(); const m=$("navoverlay"); if(m) m.classList.toggle("hidden"); }
+function closeNavOverlay(){ const m=$("navoverlay"); if(m) m.classList.add("hidden"); }
 function showPage(tab){
   document.querySelectorAll(".page").forEach(p=>p.classList.remove("on"));
   document.querySelectorAll(".navi").forEach(n=>n.classList.toggle("on",n.dataset.tab===tab));
-  const cur=$("navcur"); if(cur) cur.textContent=TAB_LABEL[tab]||"Menu";
   const el=$("page-"+tab); el.classList.add("on");
   ({oversight:renderOversight,stats:renderStats,leads:renderLeads,colleges:renderColleges,directory:renderDirectory,certification:renderCertification,instructors:renderInstructors,internships:renderInternships,research:renderResearch,board:renderBoard,org:renderOrg,events:renderEvents,reports:renderReports,tasks:renderTasks,calendar:renderCalendar,email:renderEmail}[tab])();
 }

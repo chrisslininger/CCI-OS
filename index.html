@@ -856,8 +856,8 @@ async function loadLiveData(){
 function startPreview(){
   MODE="preview"; CTX={role:"executive_director",committee_id:3,committee_name:"Seminar Committee",name:"Preview User"};
   DATA=JSON.parse(JSON.stringify(SAMPLE));
-  $("rolebar").classList.remove("hidden");
-  $("previewBanner").classList.remove("hidden");
+  const rb=$("rolebar"); if(rb) rb.classList.remove("hidden");
+  const pb=$("previewBanner"); if(pb) pb.classList.remove("hidden");
   enterApp();
 }
 function switchPreviewRole(r){
@@ -3111,12 +3111,20 @@ function renderEmail(){
 
 // ================= BOOT =================
 (async ()=>{
+  // The hosted web app (GitHub Pages) requires a real login. The Cowork artifact
+  // (any other host, where Supabase is network-blocked) opens straight to sample data.
+  const HOSTED = /github\.io$/i.test(location.hostname);
   try{
     const client=getSb();
-    if(!client) return;                       // offline / CDN blocked — stay on login, bypass still works
-    const {data:{session}}=await client.auth.getSession();
-    if(session){ MODE="live"; await loadLiveContext(); }
-  }catch(e){ console.warn("Boot session check skipped:", e); }
+    if(client){
+      const {data:{session}}=await client.auth.getSession();
+      if(session){ MODE="live"; await loadLiveContext(); return; }
+    }
+    if(!HOSTED){ startPreview(); return; }     // artifact / local preview — no login needed
+  }catch(e){
+    console.warn("Boot session check skipped:", e);
+    if(!HOSTED){ startPreview(); }
+  }
 })();
 </script>
 </body>

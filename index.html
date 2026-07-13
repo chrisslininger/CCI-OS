@@ -777,7 +777,8 @@ async function loadLiveContext(){
   const {data:{user}}=await sb.auth.getUser();
   let {data:prof}=await sb.from("profiles").select("*").eq("id",user.id).maybeSingle();
   if(!prof){ await sb.from("profiles").insert({id:user.id,email:user.email,role:"member"}); const r=await sb.from("profiles").select("*").eq("id",user.id).maybeSingle(); prof=r.data||{role:"member",email:user.email}; }
-  CTX={ role:prof.role||"member", name:prof.full_name||user.email, member_id:prof.person_id||null, user_id:user.id, email:user.email, profile:prof };
+  CTX={ role:prof.role||"member", name:prof.full_name||user.email, member_id:prof.person_id||null, user_id:user.id, email:user.email, profile:prof, chair_committees:[] };
+  try{ if(prof.person_id){ const {data:roles}=await sb.from("person_roles").select("role_key,committee_id").eq("person_id",prof.person_id); CTX.chair_committees=(roles||[]).filter(r=>["committee_chair","committee_cochair","research_director"].includes(r.role_key)&&r.committee_id).map(r=>Number(r.committee_id)); } }catch(e){ console.warn("chair roles load skipped",e); }
   document.body.classList.toggle("light", prof.theme==="light");
   const tm=$("thememode"); if(tm) tm.textContent=(prof.theme==="light")?"Light":"Dark";
   await loadLiveData();
@@ -853,6 +854,122 @@ async function loadLiveData(){
   }catch(e){ console.warn("directory load skipped:",e); DATA.people=DATA.people||[]; }
 }
 
+// ===== COWORK LIVE PATH (artifact) — pulls live Supabase data through the Cowork connector bridge =====
+const CCI_PROJECT_ID="hwbvbqmunjhkpefubfhq";
+const CCI_SQL_TOOL="mcp__edb39f4a-db84-40be-a310-00ef8a63afb2__execute_sql";
+const COWORK_META_SQL=`select json_build_object(
+  'committees',(select coalesce(json_agg(c order by c.sort),'[]') from committees c),
+  'locations',(select coalesce(json_agg(l order by l.sort),'[]') from locations l where l.active),
+  'committee_metrics',(select coalesce(json_agg(m order by m.sort),'[]') from committee_metrics m where m.active),
+  'events',(select coalesce(json_agg(e),'[]') from (select ev.*, coalesce((select json_agg(json_build_object('name',s.name,'note',s.note)) from event_speakers s where s.event_id=ev.id),'[]') as event_speakers from events ev order by ev.starts_at) e),
+  'stat_entries',(select coalesce(json_agg(se),'[]') from (select st.value, st.period_label, json_build_object('key',sm.key,'label',sm.label,'unit',sm.unit) as stat_metrics from stat_entries st left join stat_metrics sm on sm.id=st.metric_id order by st.period_start) se),
+  'reports',(select coalesce(json_agg(r),'[]') from (select cr.*, coalesce((select json_agg(json_build_object('metric_key',m.metric_key,'value',m.value)) from committee_report_metrics m where m.report_id=cr.id),'[]') as committee_report_metrics from committee_reports cr order by cr.submitted_at desc) r),
+  'tasks',(select coalesce(json_agg(t order by t.due_date),'[]') from tasks t),
+  'board',(select coalesce(json_agg(b order by b.term_start),'[]') from board_service b),
+  'colleges',(select coalesce(json_agg(c),'[]') from (select co.*, coalesce((select json_agg(json_build_object('name',k.name,'role',k.role,'email',k.email,'phone',k.phone,'is_instructor',k.is_instructor,'is_keystone',k.is_keystone,'is_our_contact',k.is_our_contact,'person_id',k.person_id)) from college_contacts k where k.college_id=co.id),'[]') as college_contacts from colleges co where co.active order by co.sort) c),
+  'instructors',(select coalesce(json_agg(i order by i.person_name),'[]') from instructor_records i),
+  'preceptors',(select coalesce(json_agg(p order by p.person_name),'[]') from preceptors p),
+  'interns',(select coalesce(json_agg(i order by i.person_name),'[]') from interns i),
+  'research',(select coalesce(json_agg(r order by r.name),'[]') from research_projects r),
+  'notes',(select coalesce(json_agg(n order by n.created_at),'[]') from contact_notes n),
+  'snapshots',(select coalesce(json_agg(s order by s.period),'[]') from stat_snapshots s),
+  'cert_requirements',(select coalesce(json_agg(cr order by cr.sort),'[]') from cert_requirements cr),
+  'people',(select coalesce(json_agg(pp),'[]') from (select p.id,p.first_name,p.last_name,p.credentials,p.email,p.mobile_phone,p.office_phone,p.personal_phone,p.practice_name,p.practice_address,p.practice_city,p.practice_state,p.practice_zip,p.practice_website,p.contact_type,p.doctor_type,p.membership_status,p.member_since,p.membership_expires,p.cert_level,p.cert_date,p.target_cert_level,p.cert_interest,p.certified_by,p.cert_initiated,p.techniques,p.instructor_status,p.school,p.notes,
+      coalesce((select json_agg(json_build_object('role_key',r.role_key,'committee_id',r.committee_id,'instructor_level',r.instructor_level)) from person_roles r where r.person_id=p.id),'[]') as person_roles,
+      coalesce((select json_agg(json_build_object('technique',c.technique,'level',c.level,'cert_date',c.cert_date,'certified_by',c.certified_by,'certificate_number',c.certificate_number,'grandfathered',c.grandfathered)) from person_certifications c where c.person_id=p.id),'[]') as person_certifications,
+      coalesce((select json_agg(json_build_object('completed',cp.completed,'completed_date',cp.completed_date,'approved_by_name',cp.approved_by_name,'requirement_id',cp.requirement_id)) from person_cert_progress cp where cp.person_id=p.id),'[]') as person_cert_progress
+    from people p
+    where (p.cert_level is not null and p.cert_level<>'none') or (p.membership_status is not null and p.membership_status<>'never') or exists(select 1 from board_service b where b.person_id=p.id) or exists(select 1 from person_roles r2 where r2.person_id=p.id)
+    order by p.last_name, p.id) pp)
+) as data;`;
+function leadsChunkSQL(limit,offset){ return `select coalesce(json_agg(pp),'[]') as data from (select p.id,p.first_name,p.last_name,p.credentials,p.email,p.mobile_phone,p.office_phone,p.personal_phone,p.practice_name,p.practice_address,p.practice_city,p.practice_state,p.practice_zip,p.practice_website,p.contact_type,p.doctor_type,p.membership_status,p.member_since,p.membership_expires,p.cert_level,p.cert_date,p.target_cert_level,p.cert_interest,p.certified_by,p.cert_initiated,p.techniques,p.instructor_status,p.school,p.notes,
+    coalesce((select json_agg(json_build_object('role_key',r.role_key,'committee_id',r.committee_id,'instructor_level',r.instructor_level)) from person_roles r where r.person_id=p.id),'[]') as person_roles,
+    coalesce((select json_agg(json_build_object('technique',c.technique,'level',c.level,'cert_date',c.cert_date,'certified_by',c.certified_by,'certificate_number',c.certificate_number,'grandfathered',c.grandfathered)) from person_certifications c where c.person_id=p.id),'[]') as person_certifications,
+    coalesce((select json_agg(json_build_object('completed',cp.completed,'completed_date',cp.completed_date,'approved_by_name',cp.approved_by_name,'requirement_id',cp.requirement_id)) from person_cert_progress cp where cp.person_id=p.id),'[]') as person_cert_progress
+  from people p where not((p.cert_level is not null and p.cert_level<>'none') or (p.membership_status is not null and p.membership_status<>'never') or exists(select 1 from board_service b where b.person_id=p.id) or exists(select 1 from person_roles r2 where r2.person_id=p.id)) order by p.last_name, p.id limit ${limit} offset ${offset}) pp;`; }
+function isCowork(){ return !!(window.cowork && typeof window.cowork.callMcpTool==="function"); }
+async function coworkQuery(sql){
+  const r=await window.cowork.callMcpTool(CCI_SQL_TOOL,{project_id:CCI_PROJECT_ID,query:sql});
+  return parseCoworkData(r);
+}
+function parseCoworkData(payload){
+  if(payload==null) return {};
+  if(typeof payload==="object" && !Array.isArray(payload)){
+    if(payload.structuredContent!=null) return parseCoworkData(payload.structuredContent);
+    if(payload.content && payload.content[0] && payload.content[0].text!=null) return parseCoworkData(payload.content[0].text);
+    if(payload.result!=null) return parseCoworkData(payload.result);
+    if(payload.data!=null) return payload.data;
+    return payload;
+  }
+  if(Array.isArray(payload)){ const row=payload[0]||{}; return (row&&row.data!=null)?row.data:row; }
+  let s=String(payload);
+  // 1) content text is usually a serialized JSON string ({"result":"..."}) — parse it whole first.
+  try{ const parsed=JSON.parse(s); if(typeof parsed!=="string") return parseCoworkData(parsed); }catch(e){}
+  // 2) Otherwise it's the human-readable result string — strip the untrusted-data wrapper, then parse the JSON inside.
+  const m=s.match(/<untrusted-data[^>]*>\s*([\s\S]*?)\s*<\/untrusted-data[^>]*>/);
+  if(m) s=m[1];
+  try{ return parseCoworkData(JSON.parse(s)); }catch(e){}
+  const a=s.indexOf("["), b=s.lastIndexOf("]");
+  if(a>=0&&b>a){ try{ return parseCoworkData(JSON.parse(s.slice(a,b+1))); }catch(e){} }
+  const oa=s.indexOf("{"), ob=s.lastIndexOf("}");
+  if(oa>=0&&ob>oa){ try{ return parseCoworkData(JSON.parse(s.slice(oa,ob+1))); }catch(e){} }
+  return {};
+}
+async function loadCoworkData(){
+  const D=await coworkQuery(COWORK_META_SQL);
+  DATA.committees=D.committees||[];
+  DATA.locations=D.locations||[];
+  DATA.events=(D.events||[]).map(e=>({...e, speakers:(e.event_speakers||[]).map(s=>({name:s.name,note:s.note}))}));
+  DATA.committee_metrics={}; (D.committee_metrics||[]).forEach(m=>{ (DATA.committee_metrics[m.committee_id]=DATA.committee_metrics[m.committee_id]||[]).push({key:m.key,label:m.label,unit:m.unit}); });
+  const latest={}; (D.stat_entries||[]).forEach(r=>{ if(r.stat_metrics&&r.stat_metrics.key) latest[r.stat_metrics.key]={label:r.stat_metrics.label,unit:r.stat_metrics.unit,value:r.value}; });
+  DATA.stat_metrics=Object.entries(latest).map(([key,v])=>({key,...v}));
+  DATA.trend=SAMPLE.trend;
+  DATA.reports=(D.reports||[]).map(r=>{ const metrics={}; (r.committee_report_metrics||[]).forEach(m=>metrics[m.metric_key]=Number(m.value)); return {...r, dbid:r.id, metrics}; });
+  DATA.tasks=(D.tasks||[]).map(t=>({...t, dbid:t.id}));
+  DATA.board=(D.board||[]).map(b=>({...b, dbid:b.id}));
+  DATA.colleges=(D.colleges||[]).map(c=>({...c, dbid:c.id, contacts:(c.college_contacts||[]).map(k=>({...k, link_id:k.person_id}))}));
+  DATA.instructors=(D.instructors||[]).map(x=>({...x, dbid:x.id, link_id:x.person_id, progress:x.progress||{}}));
+  DATA.preceptors=(D.preceptors||[]).map(x=>({...x, dbid:x.id, link_id:x.person_id, colleges:x.colleges||[], progress:x.progress||{}}));
+  DATA.interns=(D.interns||[]).map(x=>({...x, dbid:x.id, link_id:x.person_id, progress:x.progress||{}}));
+  DATA.research=(D.research||[]).map(x=>({...x, dbid:x.id, link_id:x.pi_id, co_investigators:x.co_investigators||[]}));
+  DATA.notesByPerson={}; (D.notes||[]).forEach(n=>{ (DATA.notesByPerson[n.person_id]=DATA.notesByPerson[n.person_id]||[]).push({text:n.text,by_name:n.by_name,at:n.created_at}); });
+  DATA.snapshots=(D.snapshots||[]).map(s=>({period:(s.period||"").slice(0,7),members:s.members_total,current:s.members_current,cert_l1:s.cert_level1,cert_l2:s.cert_level2,student:s.cert_student}));
+  DATA.reqIndex={}; const rl={};
+  (D.cert_requirements||[]).forEach(r=>{ DATA.reqIndex[r.key]=r.id; (rl[r.target_level]=rl[r.target_level]||[]).push({key:r.key,label:r.label,applies_to:r.applies_to}); });
+  if(Object.keys(rl).length) DATA.cert_requirements=rl;
+  // Org chart isn't stored in a live table yet, and the tasks table is empty — fall back to the
+  // designed structure so these tabs show content instead of coming up blank.
+  DATA.org = (typeof SAMPLE!=="undefined" && SAMPLE.org) ? JSON.parse(JSON.stringify(SAMPLE.org)) : [];
+  if(!DATA.tasks || !DATA.tasks.length) DATA.tasks = (typeof SAMPLE!=="undefined" && SAMPLE.tasks) ? JSON.parse(JSON.stringify(SAMPLE.tasks)) : [];
+  // Core people (certified doctors, members, board, role-holders) come back in the SAME single call as
+  // the meta above — so opening the artifact makes exactly one connector call, like the other artifacts.
+  DATA.people=(D.people||[]).map(mapCoworkPerson);
+  DATA._leadsLoaded=false; DATA._leadsLoading=false;
+  enterApp();
+}
+// The 600+ lead contacts are big, so they load only when the Leads tab is opened.
+async function loadCoworkLeads(){
+  if(!isCowork()||DATA._leadsLoaded||DATA._leadsLoading) return;
+  DATA._leadsLoading=true;
+  const PAGE=150; let off=0;
+  for(let i=0;i<12;i++){
+    let arr=[];
+    try{ const chunk=await coworkQuery(leadsChunkSQL(PAGE,off)); arr=Array.isArray(chunk)?chunk:[]; }
+    catch(e){ break; }
+    DATA.people=DATA.people.concat(arr.map(mapCoworkPerson));
+    off+=arr.length;
+    if(window.CUR_TAB){ try{ showPage(window.CUR_TAB); }catch(e){} }
+    if(arr.length<PAGE) break;
+  }
+  DATA._leadsLoaded=true; DATA._leadsLoading=false;
+  if(window.CUR_TAB){ try{ showPage(window.CUR_TAB); }catch(e){} }
+}
+function mapCoworkPerson(p){
+  const progress={};
+  (p.person_cert_progress||[]).forEach(cp=>{ const k=Object.keys(DATA.reqIndex||{}).find(kk=>DATA.reqIndex[kk]===cp.requirement_id); if(k) progress[k]={completed:cp.completed,date:cp.completed_date,approver:cp.approved_by_name}; });
+  return {...p, dbid:p.id, roles:(p.person_roles||[]).map(r=>({role_key:r.role_key,committee_id:r.committee_id,instructor_level:r.instructor_level})), certifications:(p.person_certifications||[]).map(c=>({technique:c.technique,level:c.level,cert_date:c.cert_date,certified_by:c.certified_by,certificate_number:c.certificate_number,grandfathered:c.grandfathered})), progress};
+}
+
 function startPreview(){
   MODE="preview"; CTX={role:"executive_director",committee_id:3,committee_name:"Seminar Committee",name:"Preview User"};
   DATA=JSON.parse(JSON.stringify(SAMPLE));
@@ -886,7 +1003,7 @@ function enterApp(){
   buildNav();
   showPage(tabsFor()[0]);
 }
-function roleLabel(r){ return {executive_director:"Executive Director",administrator:"Administrator",board_member:"Board Member",committee_chair:"Committee Chair",committee_cochair:"Committee Co-Chair",instructor:"Instructor",member:"CCI Member"}[r]||r||""; }
+function roleLabel(r){ return {executive_director:"Executive Director",administrator:"Administrator",board_member:"Board Member",committee_chair:"Committee Chair",committee_cochair:"Committee Co-Chair",research_director:"Research Director",instructor:"Instructor",member:"CCI Member"}[r]||r||""; }
 function initials(name){ const p=(name||"?").trim().split(/\s+/); return (((p[0]||"")[0]||"")+((p.length>1?p[p.length-1]:"")[0]||"")).toUpperCase()||"?"; }
 function renderWho(){
   injectNavStyle();
@@ -964,6 +1081,7 @@ function buildNav(){
 function toggleNavOverlay(e){ if(e) e.stopPropagation(); const m=$("navoverlay"); if(m) m.classList.toggle("hidden"); }
 function closeNavOverlay(){ const m=$("navoverlay"); if(m) m.classList.add("hidden"); }
 function showPage(tab){
+  window.CUR_TAB=tab;
   document.querySelectorAll(".page").forEach(p=>p.classList.remove("on"));
   document.querySelectorAll(".navi").forEach(n=>n.classList.toggle("on",n.dataset.tab===tab));
   const el=$("page-"+tab); el.classList.add("on");
@@ -1275,26 +1393,69 @@ async function saveEventLive(e){
 // ================= REPORTS =================
 let REPORTCOM=null, REPORTQ="";
 function viewableCommittees(){
-  if(CTX.role==="executive_director"||CTX.role==="board_member") return (DATA.committees||[]);
+  // Executive Director, Administrator, and Board Members see every committee's reports.
+  if(["executive_director","administrator","board_member"].includes(CTX.role)) return (DATA.committees||[]);
+  // A committee chair or co-chair sees only their own committee's reports.
   if((CTX.role==="committee_chair"||CTX.role==="committee_cochair")&&CTX.committee_id) return (DATA.committees||[]).filter(c=>c.id===CTX.committee_id);
   return [];
 }
 function canSubmitReport(cid){
-  return CTX.role==="executive_director" || ((CTX.role==="committee_chair"||CTX.role==="committee_cochair") && CTX.committee_id===cid);
+  // ED and Administrator can submit any; a committee chair / co-chair (or Research Director) submits only their own.
+  if(CTX.role==="executive_director"||CTX.role==="administrator") return true;
+  if((CTX.chair_committees||[]).map(Number).includes(Number(cid))) return true;
+  return (CTX.role==="committee_chair"||CTX.role==="committee_cochair") && Number(CTX.committee_id)===Number(cid);
 }
+function canSeeDraft(cid){ return canSubmitReport(cid); }
+let REPORT_EDIT=null, REPORTEXPAND={};
+const YM_MONTHS=["January","February","March","April","May","June","July","August","September","October","November","December"];
+function ymOffset(n){ const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()-n); return d.toISOString().slice(0,7); }
+function labelToYm(label){ const m=(label||"").toLowerCase().match(/([a-z]+)\s+(\d{4})/); if(!m) return ""; const i=YM_MONTHS.findIndex(x=>x.toLowerCase()===m[1]); return i>=0?m[2]+"-"+String(i+1).padStart(2,"0"):""; }
+function reportYm(r){ return (r.data&&r.data.ym)||labelToYm(r.period_label)||""; }
+function reportForMonth(cid,ym){ return (DATA.reports||[]).find(r=>r.committee_id===cid && reportYm(r)===ym); }
 function reportsFor(cid){
   return (DATA.reports||[]).filter(r=>r.committee_id===cid)
+    .filter(r=> r.status!=="draft" || canSeeDraft(cid))
     .filter(r=>{ if(!REPORTQ) return true; const s=REPORTQ.toLowerCase(); return ((r.period_label||"")+" "+(r.narrative||"")+" "+(r.submitted_by_name||"")).toLowerCase().includes(s); })
-    .sort((a,b)=>new Date(b.submitted_at||0)-new Date(a.submitted_at||0));
+    .sort((a,b)=>{ const ay=reportYm(a),by=reportYm(b); if(ay&&by&&ay!==by) return by.localeCompare(ay); return new Date(b.submitted_at||b.edited_at||0)-new Date(a.submitted_at||a.edited_at||0); });
 }
+function reportBodyHtml(r,metricsDef){
+  const tpl=reportTemplate(r.committee_id);
+  let mrows="";
+  if(tpl&&tpl.numbers){ mrows=tpl.numbers.filter(([k])=>r.metrics && r.metrics[k]!=null).map(([k,l,u])=>`<div class="drow"><span class="dlab">${l}</span><span class="dval">${fmtVal(r.metrics[k],u)}</span></div>`).join(""); }
+  else { mrows=(metricsDef||[]).filter(md=>r.metrics && r.metrics[md.key]!=null).map(md=>`<div class="drow"><span class="dlab">${md.label}</span><span class="dval">${fmtVal(r.metrics[md.key],md.unit)}</span></div>`).join(""); }
+  let listHtml="";
+  if(tpl&&tpl.autolists&&r.data&&r.data.lists){ listHtml=tpl.autolists.filter(([k])=>(r.data.lists[k]||[]).length).map(([k,l])=>`<div class="evsec" style="margin-top:10px;"><div class="evsec-h">${l}</div><div class="evsec-b">${(r.data.lists[k]||[]).map(n=>"• "+n).join("<br>")}</div></div>`).join(""); }
+  let textHtml="";
+  if(tpl&&tpl.texts&&r.data&&r.data.texts){ textHtml=tpl.texts.filter(([k])=>r.data.texts[k]).map(([k,l])=>`<div class="evsec" style="margin-top:10px;"><div class="evsec-h">${l}</div><div class="evsec-b" style="white-space:pre-wrap;">${r.data.texts[k]}</div></div>`).join(""); }
+  else if(r.narrative){ textHtml=`<div class="evsec" style="margin-top:12px;"><div class="evsec-h">Narrative</div><div class="evsec-b" style="white-space:pre-wrap;">${r.narrative}</div></div>`; }
+  return `${mrows?`<div style="margin-top:10px;">${mrows}</div>`:""}${listHtml}${textHtml}`;
+}
+function reportStamp(r){
+  const sub=r.submitted_at?`Submitted by ${r.submitted_by_name||"—"} · ${new Date(r.submitted_at).toLocaleString()}`:"";
+  const ed=r.edited_at?`Edited by ${r.edited_by_name||"—"} · ${new Date(r.edited_at).toLocaleString()}`:"";
+  return [sub,ed].filter(Boolean).join(" · ");
+}
+function toggleReport(id){ REPORTEXPAND[id]=!REPORTEXPAND[id]; renderReportsList(); }
 function reportCard(r,metricsDef){
-  const mrows=metricsDef.filter(md=>r.metrics && r.metrics[md.key]!=null).map(md=>`<div class="drow"><span class="dlab">${md.label}</span><span class="dval">${fmtVal(r.metrics[md.key],md.unit)}</span></div>`).join("");
-  return `<div class="glass pad" style="margin-bottom:14px;">
-    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:baseline;">
+  metricsDef=metricsDef||(DATA.committee_metrics&&DATA.committee_metrics[r.committee_id])||[];
+  const canEdit=canSubmitReport(r.committee_id);
+  const body=reportBodyHtml(r,metricsDef);
+  if(r.status==="draft"){
+    return `<div class="glass pad" style="margin-bottom:14px;border-color:rgba(201,162,75,.45);">
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:baseline;">
+        <div style="font-size:16px;font-weight:700;">${r.period_label} <span class="pill gold" style="font-size:10px;">Draft</span></div>
+        <div style="font-size:12px;color:var(--muted);">${r.edited_at?"Saved "+new Date(r.edited_at).toLocaleString():"Saved"} — not yet submitted</div></div>
+      ${body}
+      ${canEdit?`<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:12px;"><button class="btn" onclick="editReport('${r.id}')">Continue &amp; submit</button></div>`:""}
+    </div>`;
+  }
+  const open=!!REPORTEXPAND[r.id];
+  return `<div class="glass pad" style="margin-bottom:12px;">
+    <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;align-items:center;cursor:pointer;" onclick="toggleReport('${r.id}')">
       <div style="font-size:16px;font-weight:700;">${r.period_label}</div>
-      <div style="font-size:12px;color:var(--muted);">Submitted by ${r.submitted_by_name||"—"}${r.submitted_at?" · "+new Date(r.submitted_at).toLocaleString():""}</div></div>
-    ${mrows?`<div style="margin-top:10px;">${mrows}</div>`:""}
-    ${r.narrative?`<div class="evsec" style="margin-top:12px;"><div class="evsec-h">Narrative</div><div class="evsec-b" style="white-space:pre-wrap;">${r.narrative}</div></div>`:""}
+      <div style="display:flex;align-items:center;gap:12px;"><span style="font-size:12px;color:var(--muted);">${r.submitted_by_name||"—"}${r.submitted_at?" · "+new Date(r.submitted_at).toLocaleDateString():""}${r.edited_at?" · edited":""}</span><span style="display:inline-block;transition:.2s;transform:rotate(${open?180:0}deg);color:var(--muted);">▾</span></div>
+    </div>
+    ${open?`${body}<div style="font-size:11px;color:var(--muted);margin-top:12px;">${reportStamp(r)}</div>${canEdit?`<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:8px;"><button class="btn ghost" onclick="editReport('${r.id}')">Edit</button></div>`:""}`:""}
   </div>`;
 }
 function renderReports(){
@@ -1305,24 +1466,249 @@ function renderReports(){
   const selector = isPicker
     ? `<select class="dirinput" style="border-color:var(--line2);min-width:230px;" onchange="REPORTCOM=Number(this.value);REPORTQ='';renderReports()">${viewable.map(c=>`<option value="${c.id}" ${c.id===REPORTCOM?"selected":""}>${c.name}</option>`).join("")}</select>`
     : `<div style="font-weight:700;font-size:15px;">${viewable[0].name}</div>`;
-  const metricsDef=(DATA.committee_metrics&&DATA.committee_metrics[REPORTCOM])||[];
-  const cards=reportsFor(REPORTCOM).map(r=>reportCard(r,metricsDef)).join("");
   $("page-reports").innerHTML=`
-    <div class="topline"><div><h1>Committee Reports</h1><div class="greet">Newest first.${isPicker?" Select a committee to view its reports.":""}</div></div>
-      ${canSubmitReport(REPORTCOM)?`<button class="btn" onclick="openReportForm(${REPORTCOM})">＋ Submit report</button>`:""}</div>
+    <div class="topline"><div><h1>Committee Reports</h1><div class="greet">Newest first. ${canSubmitReport(REPORTCOM)?"Start a report for a month, save progress, then submit.":"Submitted reports — click any to expand."}</div></div>
+      ${canSubmitReport(REPORTCOM)?`<button class="btn" onclick="startReport(${REPORTCOM},'${curMonthYM()}')">＋ Start report</button>`:""}</div>
     <div class="glass pad" style="margin-bottom:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
       ${selector}
       <div style="position:relative;flex:1;min-width:200px;"><input class="dirinput" style="width:100%;padding-left:34px;" placeholder="Search reports…" value="${REPORTQ.replace(/"/g,"&quot;")}" oninput="REPORTQ=this.value;renderReportsList()">
         <span style="position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--muted);pointer-events:none;">⌕</span></div>
     </div>
-    <div id="reportlist">${cards||'<div class="empty glass pad">No reports for this committee yet.</div>'}</div>`;
+    <div id="reportlist">${renderReportListHtml()}</div>`;
 }
-function renderReportsList(){
-  const metricsDef=(DATA.committee_metrics&&DATA.committee_metrics[REPORTCOM])||[];
-  const cards=reportsFor(REPORTCOM).map(r=>reportCard(r,metricsDef)).join("");
-  $("reportlist").innerHTML=cards||'<div class="empty glass pad">No matching reports.</div>';
+function renderReportListHtml(){
+  const cid=REPORTCOM;
+  let startCards="";
+  if(canSubmitReport(cid) && !REPORTQ){
+    [curMonthYM(), ymOffset(1)].forEach(ym=>{ if(!reportForMonth(cid,ym)) startCards+=startCardHtml(cid,ym); });
+  }
+  const cards=reportsFor(cid).map(r=>reportCard(r)).join("");
+  return startCards + (cards || (startCards?"":'<div class="empty glass pad">No reports for this committee yet.</div>'));
 }
-function openReportForm(cid){
+function startCardHtml(cid,ym){
+  return `<div class="glass pad" style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;border-color:rgba(90,167,200,.35);">
+    <div><div style="font-size:16px;font-weight:700;">${ymToLabel(ym)}</div><div style="font-size:12px;color:var(--muted);">Not started</div></div>
+    <button class="btn" onclick="startReport(${cid},'${ym}')">Start this report</button></div>`;
+}
+function renderReportsList(){ const el=$("reportlist"); if(el) el.innerHTML=renderReportListHtml(); }
+// ===== Per-committee report templates (tailored online reports; central record, no email) =====
+const REPORT_TEMPLATES = {
+  instructor: {
+    autolists:[
+      ["started_l1","Started Level 1 instructor training this month"],
+      ["started_l2","Started Level 2 (Senior) instructor training this month"],
+      ["in_process","Currently in process"],
+      ["completed_l1","Completed Level 1 instructor this month"],
+      ["completed_l2","Completed Level 2 (Senior) instructor this month"]
+    ],
+    texts:[["additional","Additional information about the instructors"]]
+  },
+  curriculum:{
+    texts:[
+      ["updates","Overall updates"],
+      ["changes","Any changes to the curriculum this month?"],
+      ["concerns","Any concerns with the curriculum that need to be changed?"],
+      ["meetings","Any curriculum meetings scheduled? (also add them to the Calendar)"]
+    ]
+  },
+  seminar:{
+    numbers:[
+      ["seminars_held","Seminars held (last month)",""],
+      ["registrations","Registrations",""],
+      ["attendance","Total in attendance",""],
+      ["revenue","Revenue generated","$"],
+      ["expenses","Expenses","$"],
+      ["feedback","Average feedback score","/5"]
+    ],
+    texts:[
+      ["notes","Additional notes"],
+      ["upcoming","Upcoming seminars (next 3 months)"],
+      ["needs","Particular needs for upcoming seminars"]
+    ]
+  },
+  college_outreach:{
+    numbers:[
+      ["colleges_active","Colleges with active partnerships",""],
+      ["doctors_speaking","Doctors currently speaking",""]
+    ],
+    texts:[
+      ["events_scheduled","Events scheduled this month (also add them to the Calendar)"],
+      ["events_done","Events completed — and how attendance went at each"],
+      ["seminars_requests","Seminars being taught at colleges / requests coming in"],
+      ["notes","Committee chair notes / narrative"]
+    ]
+  },
+  internship:{
+    numbers:[
+      ["active_clinics_n","Clinics with active internships",""],
+      ["committed_students","Students committed to an internship",""],
+      ["seeking_students","Students looking for an internship home",""]
+    ],
+    autolists:[
+      ["active_clinics","Clinics running active internships"],
+      ["active_interns","Active interns (with preceptor)"],
+      ["completed_interns","Recently completed internships"]
+    ],
+    texts:[["notes","Narrative"]]
+  },
+  certification:{
+    numbers:[
+      ["active_l1","Actively certified — Level 1",""],
+      ["active_l2","Actively certified — Level 2",""],
+      ["completed_month","Completed certification this month",""],
+      ["in_student","In process — Student",""],
+      ["in_l1","In process — Level 1",""],
+      ["in_l2","In process — Level 2",""]
+    ],
+    texts:[["notes","Additional notes"]]
+  },
+  research:{
+    numbers:[
+      ["active_projects","Active research projects",""],
+      ["funds_raised","Funds raised","$"],
+      ["profit_institute","Profit to the institute","$"],
+      ["overhead","Institutional overhead","$"]
+    ],
+    texts:[
+      ["active_detail","Active projects — detail"],
+      ["completed","Completed projects"],
+      ["to_start","Projects that need to be started"],
+      ["notes","Narrative (what's shared verbally at the board meeting)"]
+    ]
+  },
+  marketing:{
+    numbers:[
+      ["spend","Marketing spend","$"],
+      ["leads","Leads generated",""],
+      ["conversions","Committed from those leads",""]
+    ],
+    texts:[["campaigns","Active campaigns"],["notes","Narrative"]]
+  },
+  nominations:{
+    numbers:[
+      ["forms_sent","Election forms sent",""],
+      ["forms_collected","Forms collected",""],
+      ["nominated","People nominated",""],
+      ["accepted","Nominations accepted",""]
+    ],
+    texts:[
+      ["season","Current stage of the election process"],
+      ["results","Results (if applicable this month)"],
+      ["notes","Narrative"]
+    ]
+  }
+};
+let REPORT_YM="", REPORT_CID=null;
+function committeeKey(cid){ const c=(DATA.committees||[]).find(x=>x.id===cid); return c?c.key:null; }
+function reportTemplate(cid){ return REPORT_TEMPLATES[committeeKey(cid)]||null; }
+function curMonthYM(){ return new Date().toISOString().slice(0,7); }
+function ymToLabel(ym){ if(!ym) return ""; const [y,m]=ym.split("-"); const mn=["January","February","March","April","May","June","July","August","September","October","November","December"][(+m)-1]||m; return mn+" "+y; }
+function instrInMonth(d,ym){ return !!d && String(d).slice(0,7)===ym; }
+function instrName(r){ if(r.person_name) return r.person_name; const p=(r.link_id||r.person_id)?findPerson(r.link_id||r.person_id):null; return p?`${p.first_name} ${p.last_name}${p.credentials?", "+p.credentials:""}`:"—"; }
+function computeInstructorLists(ym){
+  const out={started_l1:[],started_l2:[],in_process:[],completed_l1:[],completed_l2:[]};
+  (DATA.instructors||[]).forEach(r=>{
+    const nm=instrName(r);
+    if(instrInMonth(r.initiated_date,ym)){ if(r.target_level==="senior_instructor") out.started_l2.push(nm); else out.started_l1.push(nm); }
+    if(instrInMonth(r.instructor_date,ym)) out.completed_l1.push(nm);
+    if(instrInMonth(r.senior_date,ym)) out.completed_l2.push(nm);
+    if(r.target_level && r.status!=="past") out.in_process.push(nm+(r.target_level==="senior_instructor"?" (L2)":" (L1)"));
+  });
+  return out;
+}
+function computeReportAuto(cid,ym){
+  const key=committeeKey(cid), out={numbers:{},lists:{}}, ppl=DATA.people||[];
+  if(key==="instructor"){ out.lists=computeInstructorLists(ym); }
+  else if(key==="certification"){
+    out.numbers.active_l1=ppl.filter(p=>p.cert_level==="level_1").length;
+    out.numbers.active_l2=ppl.filter(p=>p.cert_level==="level_2").length;
+    out.numbers.completed_month=ppl.filter(p=>instrInMonth(p.cert_date,ym)).length;
+    out.numbers.in_student=ppl.filter(p=>p.target_cert_level==="student").length;
+    out.numbers.in_l1=ppl.filter(p=>p.target_cert_level==="level_1").length;
+    out.numbers.in_l2=ppl.filter(p=>p.target_cert_level==="level_2").length;
+  }
+  else if(key==="college_outreach"){ out.numbers.colleges_active=(DATA.colleges||[]).length; }
+  else if(key==="research"){ out.numbers.active_projects=(DATA.research||[]).length; }
+  else if(key==="internship"){
+    const it=(DATA.interns||[]), pr=(DATA.preceptors||[]);
+    const nm=x=>x.person_name||(x.link_id&&findPerson(x.link_id)?`${findPerson(x.link_id).first_name} ${findPerson(x.link_id).last_name}`:"—");
+    const active=it.filter(x=>["current","active","placed","in_progress"].includes(String(x.status||"").toLowerCase()));
+    const done=it.filter(x=>["completed","past","done","graduated"].includes(String(x.status||"").toLowerCase()));
+    out.lists.active_interns=active.map(nm);
+    out.lists.completed_interns=done.map(nm);
+    out.lists.active_clinics=pr.filter(x=>String(x.status||"").toLowerCase()!=="past").map(nm);
+    out.numbers.active_clinics_n=out.lists.active_clinics.length;
+  }
+  return out;
+}
+function startReport(cid,ym){
+  if(!canSubmitReport(cid)) return;
+  if(!reportTemplate(cid)){ openReportFormGeneric(cid); return; }
+  REPORT_CID=cid; REPORT_YM=ym||curMonthYM(); REPORT_EDIT=null;
+  $("modalBody").innerHTML=renderReportForm();
+  $("modal").classList.remove("hidden");
+}
+function editReport(rid){
+  const r=(DATA.reports||[]).find(x=>String(x.id)===String(rid)); if(!r) return;
+  if(!canSubmitReport(r.committee_id)) return;
+  REPORT_CID=r.committee_id; REPORT_YM=reportYm(r)||curMonthYM(); REPORT_EDIT=r;
+  $("modalBody").innerHTML=renderReportForm();
+  $("modal").classList.remove("hidden");
+}
+function openReportForm(cid){ startReport(cid,curMonthYM()); }
+function rerenderReportForm(){ $("modalBody").innerHTML=renderReportForm(); }
+function renderReportForm(){
+  const cid=REPORT_CID, ym=REPORT_YM, tpl=reportTemplate(cid), editing=REPORT_EDIT;
+  const cmName=((DATA.committees||[]).find(c=>c.id===cid)||{}).name||"Committee";
+  const auto=computeReportAuto(cid,ym);
+  const numVal=k=>{ if(editing&&editing.metrics&&editing.metrics[k]!=null) return editing.metrics[k]; return auto.numbers[k]!=null?auto.numbers[k]:""; };
+  const listVal=k=>{ if(editing&&editing.data&&editing.data.lists&&editing.data.lists[k]) return editing.data.lists[k].join("\n"); return (auto.lists[k]||[]).join("\n"); };
+  const textVal=k=>{ if(editing&&editing.data&&editing.data.texts&&editing.data.texts[k]) return editing.data.texts[k]; return ""; };
+  const numRows=(tpl.numbers||[]).map(([k,l,u])=>`<div class="metricrow"><label>${l}</label><input type="number" step="any" data-num="${k}" class="dirinput" style="width:130px;" placeholder="0" value="${numVal(k)}"><span class="unit">${u||""}</span></div>`).join("");
+  let listBlocks="";
+  if(tpl.autolists){ listBlocks=tpl.autolists.map(([k,l])=>`<div class="field"><label>${l}</label><textarea data-list="${k}" class="dirinput" style="width:100%;min-height:46px;" placeholder="One per line">${listVal(k)}</textarea></div>`).join(""); }
+  const textBlocks=(tpl.texts||[]).map(([k,l])=>`<div class="field"><label>${l}</label><textarea data-text="${k}" class="dirinput" style="width:100%;min-height:70px;">${textVal(k)}</textarea></div>`).join("");
+  const editingSubmitted = editing && editing.status!=="draft";
+  const btns = editingSubmitted
+    ? `<button class="btn" onclick="saveReport('submitted')">Update report</button><button class="btn ghost" onclick="closeModal()">Cancel</button>`
+    : `<button class="btn ghost" onclick="saveReport('draft')">Save progress</button><button class="btn" onclick="saveReport('submitted')">Submit report</button><button class="btn ghost" onclick="closeModal()">Cancel</button>`;
+  return `
+    <h2 style="margin:0 0 4px;text-align:left;">${cmName} — ${editing?(editingSubmitted?"edit report":"continue report"):"new report"}</h2>
+    <div style="font-size:12px;color:var(--faint);margin-bottom:14px;">Save progress keeps it visible only to your committee (and ED/Admin); Submit adds it to the record everyone can see. Numbers reflect the end of the reporting month.</div>
+    <div class="field"><label>Reporting month</label><input id="rp_month" type="month" class="dirinput" style="width:190px;" value="${ym}" onchange="REPORT_YM=this.value;rerenderReportForm()"></div>
+    ${tpl.numbers?`<div class="evsec-h">Numbers (as of end of month)</div>${numRows}`:""}
+    ${tpl.autolists?`<div class="evsec-h" style="margin-top:8px;">Names — auto-filled from records for this month, edit as needed</div>${listBlocks}`:""}
+    ${tpl.texts?`<div class="evsec-h" style="margin-top:8px;">Narrative</div>${textBlocks}`:""}
+    <div style="display:flex;gap:10px;margin-top:14px;justify-content:flex-end;">${btns}</div>
+    <div id="rp_msg" class="note"></div>`;
+}
+function saveReport(status){
+  const cid=REPORT_CID, ym=REPORT_YM;
+  if(!canSubmitReport(cid)) return;
+  if(!ym){ const m=$("rp_msg"); if(m) m.textContent="Choose a reporting month."; return; }
+  const period=ymToLabel(ym);
+  const nums={}; document.querySelectorAll("#modalBody input[data-num]").forEach(i=>{ if(i.value!=="") nums[i.dataset.num]=Number(i.value); });
+  const data={ym:ym, texts:{}, lists:{}};
+  document.querySelectorAll("#modalBody textarea[data-text]").forEach(t=>{ if((t.value||"").trim()) data.texts[t.dataset.text]=t.value.trim(); });
+  document.querySelectorAll("#modalBody textarea[data-list]").forEach(t=>{ const arr=(t.value||"").split("\n").map(s=>s.trim()).filter(Boolean); if(arr.length) data.lists[t.dataset.list]=arr; });
+  const ap=currentApprover(), now=new Date().toISOString(), narrative=data.texts.notes||data.texts.additional||"";
+  if(REPORT_EDIT){
+    const r=REPORT_EDIT, wasSubmitted=r.status!=="draft";
+    r.committee_id=cid; r.period_label=period; r.metrics=nums; r.data=data; r.narrative=narrative; r.status=status;
+    if(status==="submitted"){ if(wasSubmitted){ r.edited_at=now; r.edited_by_name=ap.name; } else { r.submitted_at=now; r.submitted_by_name=ap.name; } }
+    else { r.edited_at=now; r.edited_by_name=ap.name; }
+    if(MODE==="live") updateReportLive(r,ap);
+  } else {
+    const r={ id:"rp"+Date.now(), committee_id:cid, period_label:period, narrative:narrative, status:status,
+      submitted_by_name: status==="submitted"?ap.name:null, submitted_at: status==="submitted"?now:null,
+      edited_at: status==="draft"?now:null, edited_by_name: status==="draft"?ap.name:null, metrics:nums, data:data };
+    DATA.reports=DATA.reports||[]; DATA.reports.push(r);
+    if(MODE==="live") saveReportLive(r,ap);
+  }
+  REPORT_EDIT=null; REPORT_CID=null; REPORT_YM="";
+  closeModal(); REPORTCOM=cid; renderReports();
+}
+function openReportFormGeneric(cid){
   if(!canSubmitReport(cid)) return;
   const metricsDef=(DATA.committee_metrics&&DATA.committee_metrics[cid])||[];
   const cmName=((DATA.committees||[]).find(c=>c.id===cid)||{}).name||"Committee";
@@ -1339,6 +1725,20 @@ function openReportForm(cid){
   $("modal").classList.remove("hidden");
 }
 function createReport(cid){
+  if(!reportTemplate(cid)){ createReportGeneric(cid); return; }
+  const ym=REPORT_YM; if(!ym){ const m=$("rp_msg"); if(m) m.textContent="Choose a reporting month."; return; }
+  const period=ymToLabel(ym);
+  const nums={}; document.querySelectorAll("#modalBody input[data-num]").forEach(i=>{ if(i.value!=="") nums[i.dataset.num]=Number(i.value); });
+  const data={ym:ym, texts:{}, lists:{}};
+  document.querySelectorAll("#modalBody textarea[data-text]").forEach(t=>{ if((t.value||"").trim()) data.texts[t.dataset.text]=t.value.trim(); });
+  document.querySelectorAll("#modalBody textarea[data-list]").forEach(t=>{ const arr=(t.value||"").split("\n").map(s=>s.trim()).filter(Boolean); if(arr.length) data.lists[t.dataset.list]=arr; });
+  const ap=currentApprover();
+  const r={ id:"rp"+Date.now(), committee_id:cid, period_label:period, narrative:(data.texts.notes||data.texts.additional||""), submitted_by_name:ap.name, submitted_at:new Date().toISOString(), metrics:nums, data:data };
+  DATA.reports=DATA.reports||[]; DATA.reports.push(r);
+  if(MODE==="live") saveReportLive(r,ap);
+  closeModal(); REPORTCOM=cid; renderReports();
+}
+function createReportGeneric(cid){
   const period=($("rp_period").value||"").trim();
   if(!period){ $("rp_msg").textContent="Reporting period is required."; return; }
   const nums={}; document.querySelectorAll("#modalBody input[data-key]").forEach(i=>{ if(i.value!=="") nums[i.dataset.key]=Number(i.value); });
@@ -1352,12 +1752,22 @@ function createReport(cid){
 async function saveReportLive(r,ap){
   try{ const client=getSb(); if(!client) return;
     const {data,error}=await client.from("committee_reports").insert(
-      {committee_id:r.committee_id,period_label:r.period_label,narrative:r.narrative,status:"submitted",submitted_at:r.submitted_at,submitted_by:ap.id||null,submitted_by_name:ap.name}).select().single();
+      {committee_id:r.committee_id,period_label:r.period_label,narrative:r.narrative,status:r.status||"submitted",submitted_at:r.submitted_at||null,submitted_by:(r.status==="submitted"?ap.id:null)||null,submitted_by_name:r.submitted_by_name||null,edited_at:r.edited_at||null,edited_by_name:r.edited_by_name||null,data:r.data||null}).select().single();
     if(error){ console.warn("report save failed",error); return; }
     r.dbid=data.id;
     const rows=Object.entries(r.metrics||{}).map(([k,v])=>({report_id:data.id,metric_key:k,value:v}));
     if(rows.length) await client.from("committee_report_metrics").insert(rows);
   }catch(e){ console.warn("report save failed",e); }
+}
+async function updateReportLive(r,ap){
+  try{ const client=getSb(); if(!client) return;
+    if(!r.dbid){ return saveReportLive(r,ap); }
+    await client.from("committee_reports").update(
+      {period_label:r.period_label,narrative:r.narrative,status:r.status,submitted_at:r.submitted_at||null,submitted_by_name:r.submitted_by_name||null,edited_at:r.edited_at||null,edited_by_name:r.edited_by_name||null,data:r.data||null}).eq("id",r.dbid);
+    await client.from("committee_report_metrics").delete().eq("report_id",r.dbid);
+    const rows=Object.entries(r.metrics||{}).map(([k,v])=>({report_id:r.dbid,metric_key:k,value:v}));
+    if(rows.length) await client.from("committee_report_metrics").insert(rows);
+  }catch(e){ console.warn("report update failed",e); }
 }
 
 // ================= BOARD / NOMINATIONS =================
@@ -1901,6 +2311,7 @@ function leadsFiltered(){
   return ppl;
 }
 function renderLeads(){
+  if(isCowork()&&!DATA._leadsLoaded&&!DATA._leadsLoading){ loadCoworkLeads(); }
   const all=DATA.people||[];
   const c={all:all.length,active:all.filter(p=>membStatus(p)==="active").length,expired:all.filter(p=>membStatus(p)==="expired").length,never:all.filter(p=>membStatus(p)==="never").length};
   const seg=(k,l)=>`<button class="seg ${LEADSTATUS===k?'on':''}" onclick="LEADSTATUS='${k}';renderLeads()">${l}</button>`;
@@ -2295,7 +2706,7 @@ function certPersonBlock(p){
   }
   return `<div class="glass pad" style="margin-bottom:14px;">
     <h3 class="ch"><span><a class="namelink" onclick="openContact('${p.id}')">${p.first_name} ${p.last_name}${p.credentials?", "+p.credentials:""}</a> &nbsp;${certChip(p)}${p.cert_interest?' <span class="pill gold">Interest</span>':''}</span>
-      <span style="display:flex;gap:8px;align-items:center;">${p.target_cert_level?`<span class="pill gold">Working toward ${CERT_LABEL[p.target_cert_level]}</span>`:""}${canManageCert()?`<button class="btn ghost" style="padding:5px 12px;font-size:12px;" onclick="openCertManage('${p.id}')">⋯ Override</button>`:""}</span></h3>
+      <span style="display:flex;gap:8px;align-items:center;">${p.target_cert_level?`<span class="pill gold">Working toward ${CERT_LABEL[p.target_cert_level]}${p.cert_initiated?` · initiated ${certDateUS(p.cert_initiated)}`:""}</span>`:""}${canManageCert()?`<button class="btn ghost" style="padding:5px 12px;font-size:12px;" onclick="openCertManage('${p.id}')">⋯ Override</button>`:""}</span></h3>
     ${grandfatherLine(p)}
     ${body}
     ${certActions(p)}</div>`;
@@ -2389,8 +2800,23 @@ function tabForPerson(p){
 function initiateCert(pid,target){
   if(!canManageCert()) return;
   const p=findPerson(pid); if(!p) return;
+  // Two-step: confirm in a window with the initiation date (defaults to today) before starting the pathway.
+  $("modalBody").innerHTML=`
+    <h2 style="margin:0 0 4px;text-align:left;">Initiate ${CERT_LABEL[target]} certification</h2>
+    <div style="font-size:12px;color:var(--faint);margin-bottom:14px;">${p.first_name} ${p.last_name} — confirm the date this certification pathway is being initiated. This starts the checklist; each requirement is still locked in separately.</div>
+    <div class="field"><label>Date of initiation</label><input id="ic_date" type="date" class="dirinput" style="width:100%;" value="${todayStr()}"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;"><button class="btn" onclick="confirmInitiateCert('${pid}','${target}')">Initiate ${CERT_LABEL[target]}</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>`;
+  $("modal").classList.remove("hidden");
+}
+function confirmInitiateCert(pid,target){
+  if(!canManageCert()) return;
+  const p=findPerson(pid); if(!p) return;
+  const el=$("ic_date"); const date=el?el.value:"";
+  if(!date){ alert("Enter the date of initiation before continuing."); return; }
   p.target_cert_level=target;           // starts the pathway; they stay in their current tab with a checklist
+  p.cert_initiated=date;
   if(MODE==="live"&&p.dbid) updatePersonCertLive(p);
+  closeModal();
   CERTFILTER=tabForPerson(p);           // keep them in view
   renderCertification();
 }
@@ -2463,7 +2889,7 @@ function saveCertManage(pid){
 }
 async function updatePersonCertLive(p){
   try{ const client=getSb(); if(!client) return;
-    await client.from("people").update({cert_level:p.cert_level,cert_date:p.cert_date,target_cert_level:p.target_cert_level,cert_interest:p.cert_interest,certified_by:p.certified_by||null}).eq("id",p.dbid);
+    await client.from("people").update({cert_level:p.cert_level,cert_date:p.cert_date,target_cert_level:p.target_cert_level,cert_interest:p.cert_interest,certified_by:p.certified_by||null,cert_initiated:p.cert_initiated||null}).eq("id",p.dbid);
   }catch(e){ console.warn("cert manage save failed",e); }
 }
 // CSV export of the currently selected certification list
@@ -2654,7 +3080,21 @@ function instrActions(rec){
   }
   return btns.length?`<div class="certactions">${btns.join("")}</div>`:"";
 }
-function initiateInstr(id,target){ if(!canManageInstructors())return; const rec=findInstr(id); if(!rec)return; rec.target_level=target; persistInstr(rec); INSTRFILTER=rec.status; renderInstructors(); }
+function initiateInstr(id,target){
+  if(!canManageInstructors())return; const rec=findInstr(id); if(!rec)return;
+  $("modalBody").innerHTML=`
+    <h2 style="margin:0 0 4px;text-align:left;">Initiate ${INSTR_LEVEL[target]} training</h2>
+    <div style="font-size:12px;color:var(--faint);margin-bottom:14px;">${rec.person_name} — confirm the date this instructor pathway is being initiated. Each training criterion is still locked in separately.</div>
+    <div class="field"><label>Date of initiation</label><input id="ii_date" type="date" class="dirinput" style="width:100%;" value="${todayStr()}"></div>
+    <div style="display:flex;gap:10px;margin-top:14px;"><button class="btn" onclick="confirmInitiateInstr('${id}','${target}')">Initiate ${INSTR_LEVEL[target]}</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>`;
+  $("modal").classList.remove("hidden");
+}
+function confirmInitiateInstr(id,target){
+  if(!canManageInstructors())return; const rec=findInstr(id); if(!rec)return;
+  const el=$("ii_date"); const date=el?el.value:"";
+  if(!date){ alert("Enter the date of initiation before continuing."); return; }
+  rec.target_level=target; rec.initiated_date=date; persistInstr(rec); closeModal(); INSTRFILTER=rec.status; renderInstructors();
+}
 function beginInstrCertify(id){ if(!canManageInstructors())return; const rec=findInstr(id); if(!rec||!instrAllDone(rec))return; PENDING_INSTRCERT[id]=true; renderInstructors(); }
 function cancelInstrCertify(id){ delete PENDING_INSTRCERT[id]; renderInstructors(); }
 function confirmInstrCertify(id){
@@ -2717,7 +3157,7 @@ function saveInstrManage(id){
   rec.technique=$("im_tech").value; rec.level=$("im_level").value||null; rec.target_level=$("im_target").value||null; rec.status=$("im_status").value;
   persistInstr(rec); closeModal(); INSTRFILTER=rec.status; renderInstructors();
 }
-function instrRow(rec){ return {person_id:rec.person_id||null,person_name:rec.person_name,technique:rec.technique,status:rec.status,level:rec.level||null,target_level:rec.target_level||null,instructor_date:rec.instructor_date||null,senior_date:rec.senior_date||null,certified_by:rec.certified_by||null,end_reason:rec.end_reason||null,end_date:rec.end_date||null,progress:rec.progress||{}}; }
+function instrRow(rec){ return {person_id:rec.person_id||null,person_name:rec.person_name,technique:rec.technique,status:rec.status,level:rec.level||null,target_level:rec.target_level||null,instructor_date:rec.instructor_date||null,senior_date:rec.senior_date||null,certified_by:rec.certified_by||null,end_reason:rec.end_reason||null,end_date:rec.end_date||null,initiated_date:rec.initiated_date||null,progress:rec.progress||{}}; }
 async function saveInstrLive(rec){ try{ const c=getSb(); if(!c)return; const {data,error}=await c.from("instructor_records").insert(instrRow(rec)).select().single(); if(!error&&data) rec.dbid=data.id; }catch(e){ console.warn("instr save failed",e); } }
 async function updateInstrLive(rec){ try{ const c=getSb(); if(!c)return; await c.from("instructor_records").update(instrRow(rec)).eq("id",rec.dbid); }catch(e){ console.warn("instr update failed",e); } }
 
@@ -3111,19 +3551,25 @@ function renderEmail(){
 
 // ================= BOOT =================
 (async ()=>{
-  // The hosted web app (GitHub Pages) requires a real login. The Cowork artifact
-  // (any other host, where Supabase is network-blocked) opens straight to sample data.
+  // Cowork artifact: pull LIVE data through the Cowork connector bridge (no direct network, no login).
+  // Hosted web app (GitHub Pages): real Supabase login. Local/other: sample preview.
   const HOSTED = /github\.io$/i.test(location.hostname);
   try{
+    if(isCowork()){
+      MODE="live";
+      CTX={role:"executive_director", name:"CCI OS · Live", committee_id:null, committee_name:null, member_id:null, user_id:null};
+      await loadCoworkData();
+      return;
+    }
     const client=getSb();
     if(client){
       const {data:{session}}=await client.auth.getSession();
       if(session){ MODE="live"; await loadLiveContext(); return; }
     }
-    if(!HOSTED){ startPreview(); return; }     // artifact / local preview — no login needed
+    if(!HOSTED){ startPreview(); return; }     // local preview — sample data
   }catch(e){
-    console.warn("Boot session check skipped:", e);
-    if(!HOSTED){ startPreview(); }
+    console.warn("Boot failed, falling back to sample:", e);
+    startPreview();
   }
 })();
 </script>

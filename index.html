@@ -798,13 +798,13 @@ async function loadLiveData(){
   const [committees,stat,events,locations,cmetrics] = await Promise.all([
     sb.from("committees").select("*").order("sort"),
     sb.from("stat_entries").select("value,period_label,stat_metrics(key,label,unit)").order("period_start"),
-    sb.from("events").select("*, event_speakers(name,note)").order("starts_at"),
+    sb.from("events").select("*, event_speakers(name,note,is_keynote,do_homework,speaker_title,person_id)").order("starts_at"),
     sb.from("locations").select("*").eq("active",true).order("sort"),
     sb.from("committee_metrics").select("*").eq("active",true).order("sort"),
   ]);
   DATA.committees = committees.data||[];
   DATA.locations = locations.data||[];
-  DATA.events = (events.data||[]).map(e=>({...e, speakers:(e.event_speakers||[]).map(s=>({name:s.name,note:s.note}))}));
+  DATA.events = (events.data||[]).map(e=>({...e, speakers:(e.event_speakers||[]).map(s=>({name:s.name,note:s.note,person_id:s.person_id,speaker_title:s.speaker_title,is_keynote:s.is_keynote,do_homework:s.do_homework}))}));
   // committee metric definitions keyed by committee id
   DATA.committee_metrics={}; (cmetrics.data||[]).forEach(m=>{ (DATA.committee_metrics[m.committee_id]=DATA.committee_metrics[m.committee_id]||[]).push({key:m.key,label:m.label,unit:m.unit}); });
   // latest value per stat metric
@@ -852,6 +852,20 @@ async function loadLiveData(){
       return {...p, dbid:p.id, roles:(p.person_roles||[]).map(r=>({role_key:r.role_key,committee_id:r.committee_id,instructor_level:r.instructor_level})), certifications:(p.person_certifications||[]).map(c=>({technique:c.technique,level:c.level,cert_date:c.cert_date,certified_by:c.certified_by,certificate_number:c.certificate_number,grandfathered:c.grandfathered})), progress};
     });
   }catch(e){ console.warn("directory load skipped:",e); DATA.people=DATA.people||[]; }
+  // CE / events commerce layer (registrations, sessions, attendance, accreditations, completions)
+  try{
+    const [regRes,accRes,sesRes,saRes,compRes,cbRes]=await Promise.all([
+      sb.from("event_registrations").select("*").order("created_at",{ascending:false}),
+      sb.from("accreditations").select("*, credentialing_bodies(name,slug)"),
+      sb.from("event_sessions").select("*").order("sort"),
+      sb.from("session_attendance").select("*"),
+      sb.from("completions").select("*"),
+      sb.from("credentialing_bodies").select("*")
+    ]);
+    DATA.registrations=regRes.data||[];
+    DATA.accreditations=(accRes.data||[]).map(a=>({...a, body_name:a.credentialing_bodies&&a.credentialing_bodies.name, body_slug:a.credentialing_bodies&&a.credentialing_bodies.slug}));
+    DATA.eventSessions=sesRes.data||[]; DATA.sessionAttendance=saRes.data||[]; DATA.completions=compRes.data||[]; DATA.credentialingBodies=cbRes.data||[];
+  }catch(e){ console.warn("CE layer load skipped:",e); DATA.registrations=DATA.registrations||[]; }
 }
 
 // ===== COWORK LIVE PATH (artifact) — pulls live Supabase data through the Cowork connector bridge =====
@@ -861,7 +875,7 @@ const COWORK_META_SQL=`select json_build_object(
   'committees',(select coalesce(json_agg(c order by c.sort),'[]') from committees c),
   'locations',(select coalesce(json_agg(l order by l.sort),'[]') from locations l where l.active),
   'committee_metrics',(select coalesce(json_agg(m order by m.sort),'[]') from committee_metrics m where m.active),
-  'events',(select coalesce(json_agg(e),'[]') from (select ev.*, coalesce((select json_agg(json_build_object('name',s.name,'note',s.note)) from event_speakers s where s.event_id=ev.id),'[]') as event_speakers from events ev order by ev.starts_at) e),
+  'events',(select coalesce(json_agg(e),'[]') from (select ev.*, coalesce((select json_agg(json_build_object('name',s.name,'note',s.note,'person_id',s.person_id,'speaker_title',s.speaker_title,'is_keynote',s.is_keynote,'do_homework',s.do_homework)) from event_speakers s where s.event_id=ev.id),'[]') as event_speakers from events ev order by ev.starts_at) e),
   'stat_entries',(select coalesce(json_agg(se),'[]') from (select st.value, st.period_label, json_build_object('key',sm.key,'label',sm.label,'unit',sm.unit) as stat_metrics from stat_entries st left join stat_metrics sm on sm.id=st.metric_id order by st.period_start) se),
   'reports',(select coalesce(json_agg(r),'[]') from (select cr.*, coalesce((select json_agg(json_build_object('metric_key',m.metric_key,'value',m.value)) from committee_report_metrics m where m.report_id=cr.id),'[]') as committee_report_metrics from committee_reports cr order by cr.submitted_at desc) r),
   'tasks',(select coalesce(json_agg(t order by t.due_date),'[]') from tasks t),
@@ -874,7 +888,13 @@ const COWORK_META_SQL=`select json_build_object(
   'notes',(select coalesce(json_agg(n order by n.created_at),'[]') from contact_notes n),
   'snapshots',(select coalesce(json_agg(s order by s.period),'[]') from stat_snapshots s),
   'cert_requirements',(select coalesce(json_agg(cr order by cr.sort),'[]') from cert_requirements cr),
-  'people',(select coalesce(json_agg(pp),'[]') from (select p.id,p.first_name,p.last_name,p.credentials,p.email,p.mobile_phone,p.office_phone,p.personal_phone,p.practice_name,p.practice_address,p.practice_city,p.practice_state,p.practice_zip,p.practice_website,p.contact_type,p.doctor_type,p.membership_status,p.member_since,p.membership_expires,p.cert_level,p.cert_date,p.target_cert_level,p.cert_interest,p.certified_by,p.cert_initiated,p.techniques,p.instructor_status,p.school,p.notes,
+  'registrations',(select coalesce(json_agg(r order by r.created_at desc),'[]') from event_registrations r),
+  'accreditations',(select coalesce(json_agg(a),'[]') from (select ac.*, cb.name as body_name, cb.slug as body_slug from accreditations ac left join credentialing_bodies cb on cb.id=ac.credentialing_body_id) a),
+  'event_sessions',(select coalesce(json_agg(s order by s.sort),'[]') from event_sessions s),
+  'session_attendance',(select coalesce(json_agg(sa),'[]') from session_attendance sa),
+  'completions',(select coalesce(json_agg(c),'[]') from completions c),
+  'credentialing_bodies',(select coalesce(json_agg(b),'[]') from credentialing_bodies b),
+  'people',(select coalesce(json_agg(pp),'[]') from (select p.id,p.first_name,p.last_name,p.credentials,p.email,p.mobile_phone,p.office_phone,p.personal_phone,p.practice_name,p.practice_address,p.practice_city,p.practice_state,p.practice_zip,p.practice_website,p.contact_type,p.doctor_type,p.membership_status,p.member_since,p.membership_expires,p.cert_level,p.cert_date,p.target_cert_level,p.cert_interest,p.certified_by,p.cert_initiated,p.techniques,p.instructor_status,p.school,p.notes,p.bio,p.photo_url,
       coalesce((select json_agg(json_build_object('role_key',r.role_key,'committee_id',r.committee_id,'instructor_level',r.instructor_level)) from person_roles r where r.person_id=p.id),'[]') as person_roles,
       coalesce((select json_agg(json_build_object('technique',c.technique,'level',c.level,'cert_date',c.cert_date,'certified_by',c.certified_by,'certificate_number',c.certificate_number,'grandfathered',c.grandfathered)) from person_certifications c where c.person_id=p.id),'[]') as person_certifications,
       coalesce((select json_agg(json_build_object('completed',cp.completed,'completed_date',cp.completed_date,'approved_by_name',cp.approved_by_name,'requirement_id',cp.requirement_id)) from person_cert_progress cp where cp.person_id=p.id),'[]') as person_cert_progress
@@ -882,7 +902,7 @@ const COWORK_META_SQL=`select json_build_object(
     where (p.cert_level is not null and p.cert_level<>'none') or (p.membership_status is not null and p.membership_status<>'never') or exists(select 1 from board_service b where b.person_id=p.id) or exists(select 1 from person_roles r2 where r2.person_id=p.id)
     order by p.last_name, p.id) pp)
 ) as data;`;
-function leadsChunkSQL(limit,offset){ return `select coalesce(json_agg(pp),'[]') as data from (select p.id,p.first_name,p.last_name,p.credentials,p.email,p.mobile_phone,p.office_phone,p.personal_phone,p.practice_name,p.practice_address,p.practice_city,p.practice_state,p.practice_zip,p.practice_website,p.contact_type,p.doctor_type,p.membership_status,p.member_since,p.membership_expires,p.cert_level,p.cert_date,p.target_cert_level,p.cert_interest,p.certified_by,p.cert_initiated,p.techniques,p.instructor_status,p.school,p.notes,
+function leadsChunkSQL(limit,offset){ return `select coalesce(json_agg(pp),'[]') as data from (select p.id,p.first_name,p.last_name,p.credentials,p.email,p.mobile_phone,p.office_phone,p.personal_phone,p.practice_name,p.practice_address,p.practice_city,p.practice_state,p.practice_zip,p.practice_website,p.contact_type,p.doctor_type,p.membership_status,p.member_since,p.membership_expires,p.cert_level,p.cert_date,p.target_cert_level,p.cert_interest,p.certified_by,p.cert_initiated,p.techniques,p.instructor_status,p.school,p.notes,p.bio,p.photo_url,
     coalesce((select json_agg(json_build_object('role_key',r.role_key,'committee_id',r.committee_id,'instructor_level',r.instructor_level)) from person_roles r where r.person_id=p.id),'[]') as person_roles,
     coalesce((select json_agg(json_build_object('technique',c.technique,'level',c.level,'cert_date',c.cert_date,'certified_by',c.certified_by,'certificate_number',c.certificate_number,'grandfathered',c.grandfathered)) from person_certifications c where c.person_id=p.id),'[]') as person_certifications,
     coalesce((select json_agg(json_build_object('completed',cp.completed,'completed_date',cp.completed_date,'approved_by_name',cp.approved_by_name,'requirement_id',cp.requirement_id)) from person_cert_progress cp where cp.person_id=p.id),'[]') as person_cert_progress
@@ -919,7 +939,7 @@ async function loadCoworkData(){
   const D=await coworkQuery(COWORK_META_SQL);
   DATA.committees=D.committees||[];
   DATA.locations=D.locations||[];
-  DATA.events=(D.events||[]).map(e=>({...e, speakers:(e.event_speakers||[]).map(s=>({name:s.name,note:s.note}))}));
+  DATA.events=(D.events||[]).map(e=>({...e, speakers:(e.event_speakers||[]).map(s=>({name:s.name,note:s.note,person_id:s.person_id,speaker_title:s.speaker_title,is_keynote:s.is_keynote,do_homework:s.do_homework}))}));
   DATA.committee_metrics={}; (D.committee_metrics||[]).forEach(m=>{ (DATA.committee_metrics[m.committee_id]=DATA.committee_metrics[m.committee_id]||[]).push({key:m.key,label:m.label,unit:m.unit}); });
   const latest={}; (D.stat_entries||[]).forEach(r=>{ if(r.stat_metrics&&r.stat_metrics.key) latest[r.stat_metrics.key]={label:r.stat_metrics.label,unit:r.stat_metrics.unit,value:r.value}; });
   DATA.stat_metrics=Object.entries(latest).map(([key,v])=>({key,...v}));
@@ -937,6 +957,7 @@ async function loadCoworkData(){
   DATA.reqIndex={}; const rl={};
   (D.cert_requirements||[]).forEach(r=>{ DATA.reqIndex[r.key]=r.id; (rl[r.target_level]=rl[r.target_level]||[]).push({key:r.key,label:r.label,applies_to:r.applies_to}); });
   if(Object.keys(rl).length) DATA.cert_requirements=rl;
+  DATA.registrations=D.registrations||[]; DATA.accreditations=D.accreditations||[]; DATA.eventSessions=D.event_sessions||[]; DATA.sessionAttendance=D.session_attendance||[]; DATA.completions=D.completions||[]; DATA.credentialingBodies=D.credentialing_bodies||[];
   // Org chart isn't stored in a live table yet, and the tasks table is empty — fall back to the
   // designed structure so these tabs show content instead of coming up blank.
   DATA.org = (typeof SAMPLE!=="undefined" && SAMPLE.org) ? JSON.parse(JSON.stringify(SAMPLE.org)) : [];
@@ -1237,29 +1258,56 @@ function fmtEventWhen(e){
   return {line1:`${dow1}–${dow2}, ${range}`, line2:hasTime?"Starts "+s.toLocaleTimeString(undefined,tOpt):"", multi:true};
 }
 function canAddEvents(){ return ["executive_director","board_member","committee_chair","committee_cochair"].includes(CTX.role); }
+const EVENT_CATEGORIES=["Intro Course","Fundamental 1","Fundamental 2","Fundamental 3","AdvO Intensive","Bridging the Gap (A.O. → AdvO)","Bootcamp","Annual Conference","Webinar","Other"];
+const CE_SCHOOLS=["Sherman College of Chiropractic","Life University","Palmer College of Chiropractic"];
+const STANDARD_REFUND_POLICY="Full refund up to 30 days before the event. 50% refund for cancellations 14–30 days prior. No refunds within 14 days of the event, but your registration may be transferred to a future CCI event or to another doctor at no charge.";
+function canManageEvents(){ return ["executive_director","administrator","board_member","committee_chair","committee_cochair"].includes(CTX.role); }
+function evStatusBadge(e){ return e.status==="published"?'<span class="pill ok" style="font-size:10px;">Live</span>':'<span class="pill gold" style="font-size:10px;">Draft</span>'; }
+function memberSavingsNote(category,price){
+  if(category==="Bootcamp"||category==="Annual Conference") return "Included with active membership.";
+  if(!category||category==="Webinar") return "";
+  const p=Number(price)||0; return p?`Members save $200 → member price $${Math.max(0,p-200)}.`:"Members save $200 on seminars.";
+}
+function eventPrice(e){ return (e.price!=null&&e.price!=="")?`$${e.price}`:""; }
 function renderEvents(){
   $("page-events").innerHTML=`
-    <div class="topline"><div><h1>Events &amp; Meetings</h1><div class="greet">Keystone events, meetings and trainings.</div></div>
+    <div class="topline"><div><h1>Events &amp; Trainings</h1><div class="greet">Each event is one instance — its own dates, location, speakers and pricing. This feeds the public website.</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn" onclick="openEventForm()">＋ Add meeting / event</button>
+        ${canManageEvents()?`<button class="btn" onclick="openEventForm()">＋ Create event</button>`:""}
       </div></div>
     <div class="segwrap"><button class="seg ${EVENTVIEW==='list'?'on':''}" onclick="EVENTVIEW='list';renderEvents()">List</button><button class="seg ${EVENTVIEW==='calendar'?'on':''}" onclick="EVENTVIEW='calendar';renderEvents()">Calendar</button></div>
     <div id="eventsBody"></div>`;
   if(EVENTVIEW==="list") renderEventsList(); else renderEventsCalendar();
 }
 function renderEventsList(){
-  const items=[...(DATA.events||[])].sort((a,b)=>new Date(a.starts_at)-new Date(b.starts_at));
-  const rows=items.map(e=>{
-    const w=fmtEventWhen(e);
-    const spk=(e.speakers&&e.speakers.length)?" · "+e.speakers.map(s=>s.name).join(", "):"";
-    return `<div class="glass pad evrow" style="margin-bottom:12px;cursor:pointer;" onclick="openEvent('${e.id}')">
-      <div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;">
-        <div style="min-width:150px;"><div style="font-weight:700;font-size:13px;color:var(--cyan);">${e.is_keystone?'★ ':''}${w.line1}</div><div style="font-size:12px;color:var(--text2);">${w.line2}</div></div>
-        <div style="flex:1;min-width:200px;"><div class="h" style="font-size:15px;font-weight:600;">${e.title} ${typePill(e.event_type)}${e.is_keystone?' <span class="pill gold">Keystone</span>':''}</div>
-          <div class="s">${e.location||"—"}${e.zoom_url?" · Zoom":""}${spk}</div></div>
-      </div></div>`;
-  }).join("");
-  $("eventsBody").innerHTML=rows||'<div class="empty glass pad">No upcoming events.</div>';
+  const items=[...(DATA.events||[])].sort((a,b)=>new Date(a.starts_at||0)-new Date(b.starts_at||0));
+  const rows=items.map(eventCard).join("");
+  $("eventsBody").innerHTML=rows||'<div class="empty glass pad">No events yet.</div>';
+}
+function eventCard(e){
+  const w=fmtEventWhen(e);
+  const cat=e.category||e.event_type||"";
+  const kn=(e.speakers||[]).find(s=>s.is_keynote);
+  const spk=(e.speakers&&e.speakers.length)?e.speakers.map(s=>s.name+(s.is_keynote?" ★":"")).join(", "):"";
+  const img=e.primary_image?`<div style="width:132px;height:84px;border-radius:10px;flex-shrink:0;border:1px solid var(--line);background:#0b1524 center/cover no-repeat;background-image:url('${e.primary_image}');"></div>`:"";
+  const pr=eventPrice(e);
+  const canM=canManageEvents();
+  return `<div class="glass pad" style="margin-bottom:12px;">
+    <div style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap;">
+      ${img}
+      <div style="flex:1;min-width:220px;cursor:pointer;" onclick="openEvent('${e.id}')">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:4px;">${cat?`<span class="pill info">${cat}</span>`:""}${evStatusBadge(e)}${kn?'<span class="pill gold" style="font-size:10px;">Keynote</span>':""}</div>
+        <div style="font-size:16px;font-weight:700;">${e.title||"(untitled)"}</div>
+        ${e.subtitle?`<div style="font-size:12px;color:var(--muted);">${e.subtitle}</div>`:""}
+        <div class="s" style="margin-top:4px;">${w.line1}${w.line2?" · "+w.line2:""} · ${e.zoom_url?"Virtual (Zoom)":(e.location||"—")}${pr?" · "+pr:""}</div>
+        ${spk?`<div style="font-size:12px;color:var(--text2);margin-top:2px;">${spk}</div>`:""}
+      </div>
+      ${canM?`<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+        <button class="btn ghost" style="padding:5px 11px;font-size:12px;" onclick="editEvent('${e.id}')">Edit</button>
+        <button class="btn ghost" style="padding:5px 11px;font-size:12px;" onclick="duplicateEvent('${e.id}')">Duplicate</button>
+        <button class="btn ghost" style="padding:5px 11px;font-size:12px;color:var(--warn2);" onclick="removeEvent('${e.id}')">Remove</button>
+      </div>`:""}
+    </div></div>`;
 }
 function monthGrid(ref, moveName){
   const y=ref.getFullYear(), mo=ref.getMonth();
@@ -1302,92 +1350,345 @@ function locByName(name){ return (DATA.locations||[]).find(l=>locLabel(l)===name
 function openEvent(id){
   const e=(DATA.events||[]).find(x=>String(x.id)===String(id)); if(!e)return;
   const w=fmtEventWhen(e);
-  const speakers=(e.speakers&&e.speakers.length)?e.speakers.map(s=>s.name+(s.note?` (${s.note})`:"")).join(", "):"";
   const loc=locByName(e.location); const lr=loc?locResolve(loc):null;
-  const joinBtn = e.zoom_url?`<a class="joinbtn" href="${e.zoom_url}" target="_blank">Join meeting →</a>`:"";
-  const where = e.location==="Zoom"||!e.location
-    ? (e.zoom_url?joinBtn:(e.location||"—"))
-    : `${e.location}${lr?`<div style="color:var(--muted);font-size:12px;margin-top:2px;">${[lr.address,[lr.city,lr.state].filter(Boolean).join(", "),lr.phone].filter(Boolean).join(" · ")}</div>`:""}${e.zoom_url?`<div style="margin-top:8px;">${joinBtn}</div>`:""}`;
-  const sec=(h,b)=> b?`<div class="evsec"><div class="evsec-h">${h}</div><div class="evsec-b">${b}</div></div>`:"";
+  const sec=(h,b)=> b?`<div class="evsec" style="margin-top:10px;"><div class="evsec-h">${h}</div><div class="evsec-b" style="white-space:pre-wrap;">${b}</div></div>`:"";
+  const speakers=(e.speakers||[]).map(s=>{ const p=s.person_id?findPerson(s.person_id):null; const cred=s.credentials||(p&&p.credentials)||""; const bio=s.bio||(p&&p.bio)||""; return `<div style="margin-bottom:8px;"><b>${s.name}${s.is_keynote?' ★ Keynote':''}</b>${cred?`, ${cred}`:""}${s.speaker_title?` — ${s.speaker_title}`:""}${bio?`<div style="font-size:12px;color:var(--text2);margin-top:2px;white-space:pre-wrap;">${bio}</div>`:""}</div>`; }).join("");
+  const msn=memberSavingsNote(e.category,e.price);
+  const pricing = (e.price!=null&&e.price!=="") ? `$${e.price}${msn?` · <span style="color:var(--gold2);">${msn}</span>`:""}${e.early_bird&&e.early_bird_price!=null?` · Early-bird $${e.early_bird_price}${e.early_bird_until?" until "+new Date(e.early_bird_until).toLocaleDateString():""}`:""}` : "";
+  const ce = e.ce_credits ? `${e.ce_school||"CE credits"} — ${e.ce_mode==="addon"?("Add-on"+(e.ce_price!=null&&e.ce_price!==""?` $${e.ce_price}`:"")):"Included"}` : "";
+  const roomBlock = e.room_block_hotel ? `${e.room_block_hotel}${e.room_block_rate?` · ${e.room_block_rate}`:""}${e.room_block_by?` · book by ${new Date(e.room_block_by).toLocaleDateString()}`:""}` : "";
+  const where = e.zoom_url ? `Virtual — <a class="namelink" href="${e.zoom_url}" target="_blank">Join link</a>` : `${e.location||"—"}${lr&&(lr.address||lr.city)?`<div style="color:var(--muted);font-size:12px;margin-top:2px;">${[lr.address,[lr.city,lr.state].filter(Boolean).join(", ")].filter(Boolean).join(" · ")}</div>`:""}${loc&&loc.highlight?`<div style="font-size:12px;color:var(--text2);margin-top:4px;">${loc.highlight}</div>`:""}`;
+  const regWin = (e.reg_opens||e.reg_closes)?`Opens ${e.reg_opens?new Date(e.reg_opens).toLocaleString():"—"} · Closes ${e.reg_closes?new Date(e.reg_closes).toLocaleString():"—"}`:"";
+  const hero = e.primary_image?`<div style="height:180px;border-radius:12px;margin-bottom:14px;border:1px solid var(--line);background:#0b1524 center/cover no-repeat;background-image:url('${e.primary_image}');"></div>`:"";
   $("modalBody").innerHTML=`
-    <h2 style="margin:0 0 8px;text-align:left;">${e.is_keystone?'★ ':''}${e.title}</h2>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:18px;">${typePill(e.event_type)}${e.is_keystone?' <span class="pill gold">Keystone</span>':''}${e.audience?` <span class="pill info">${e.audience}</span>`:''}</div>
-    ${sec("When", `${w.line1}${w.line2?` &nbsp;·&nbsp; ${w.line2}`:""}`)}
-    ${sec("Where", where)}
-    ${sec("Speakers / Running", speakers)}
-    ${sec("Agenda", e.agenda?`<div style="white-space:pre-wrap;">${e.agenda}</div>`:"")}
-    ${sec("Details", e.description)}`;
+    ${hero}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">${e.category?`<span class="pill info">${e.category}</span>`:""}${evStatusBadge(e)}</div>
+    <h2 style="margin:0 0 4px;text-align:left;">${e.title||""}</h2>
+    ${e.subtitle?`<div style="color:var(--muted);margin-bottom:8px;">${e.subtitle}</div>`:""}
+    ${sec("When",`${w.line1}${w.line2?" · "+w.line2:""}${e.timezone?" ("+e.timezone+")":""}`)}
+    ${sec("Where",where)}
+    ${sec("Room block",roomBlock)}
+    ${sec("About this event",e.description)}
+    ${sec("Agenda",e.agenda)}
+    ${speakers?`<div class="evsec" style="margin-top:10px;"><div class="evsec-h">Speakers</div><div class="evsec-b">${speakers}</div></div>`:""}
+    ${sec("Pricing",pricing)}
+    ${sec("CE credits",ce)}
+    ${sec("Capacity",(e.capacity!=null&&e.capacity!=="")?e.capacity+" seats":"")}
+    ${sec("Registration window",regWin)}
+    ${sec("Prerequisites",e.prerequisites)}
+    ${e.video_url?`<div class="evsec" style="margin-top:10px;"><div class="evsec-h">Promo video</div><div class="evsec-b"><a class="namelink" href="${e.video_url}" target="_blank">${e.video_url}</a></div></div>`:""}
+    ${sec("Refund / cancellation policy",e.refund_policy)}
+    ${canManageEvents()?`<div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap;"><button class="btn" onclick="openEventRegs('${e.id}')">Registrations &amp; check-in</button><button class="btn ghost" onclick="editEvent('${e.id}')">Edit</button><button class="btn ghost" onclick="duplicateEvent('${e.id}')">Duplicate</button><button class="btn ghost" onclick="closeModal()">Close</button></div>`:""}`;
   $("modal").classList.remove("hidden");
 }
-function openEventForm(preset){
-  const canAll = CTX.role==="executive_director"||CTX.role==="board_member";
-  const isChair = CTX.role==="committee_chair"||CTX.role==="committee_cochair";
-  const types = canAll ? ["meeting","board","committee","training","seminar","deadline"] : isChair ? ["meeting","committee","training"] : ["meeting"];
-  const t = preset&&types.includes(preset)?preset:types[0];
-  const typeOpts=types.map(x=>`<option value="${x}" ${x===t?"selected":""}>${x.charAt(0).toUpperCase()+x.slice(1)}</option>`).join("");
-  const locOpts=['<option value="">Select a location…</option>','<option value="Zoom">Zoom (virtual)</option>']
-    .concat((DATA.locations||[]).filter(l=>l.is_seminar_venue!==false).map(l=>{const r=locResolve(l);return `<option value="${locLabel(l)}">${locLabel(l)}${r.city?` — ${r.city}, ${r.state}`:""}</option>`;}))
-    .concat(['<option value="__other">Other (type in)…</option>']).join("");
-  EV_SPK_CANDIDATES = Array.from(new Set((DATA.people||[])
-    .filter(p=>(p.roles||[]).some(r=>r.role_key==="board_member"))
-    .map(p=>`Dr. ${p.first_name} ${p.last_name}`)));
-  EV_SPK_SEL = new Set();
-  $("modalBody").innerHTML=`
-    <h2 style="margin:0 0 14px;text-align:left;">Add event</h2>
-    <div class="field"><label>Title</label><input id="ev_title" class="dirinput" style="width:100%;"></div>
-    <div class="field"><label>Type</label><select id="ev_type" class="dirinput" style="width:100%;">${typeOpts}</select></div>
-    <div class="field"><label>Starts</label><input id="ev_start" type="datetime-local" class="dirinput" style="width:100%;"></div>
-    <div class="field"><label>Ends <span style="color:var(--faint);">(set a later day for a multi-day event)</span></label><input id="ev_end" type="datetime-local" class="dirinput" style="width:100%;"></div>
-    <div class="field"><label>Location</label><select id="ev_loc" class="dirinput" style="width:100%;" onchange="evLocChange()">${locOpts}</select></div>
-    <div class="field hidden" id="ev_otherwrap"><label>Location name / address</label><input id="ev_other" class="dirinput" style="width:100%;"></div>
-    <div class="field hidden" id="ev_zoomwrap"><label>Zoom link <button class="btn ghost" style="padding:3px 9px;font-size:11px;margin-left:6px;" onclick="window.open('https://zoom.us/meeting/schedule','_blank')">Open Zoom to schedule</button></label><input id="ev_zoom" class="dirinput" style="width:100%;" placeholder="Paste the Zoom invite link"></div>
-    <div class="field"><label>Speakers / who's running <span style="color:var(--faint);">(check board members, or add others)</span></label><div id="ev_speakerbox"></div></div>
-    <div class="field"><label>Agenda</label><textarea id="ev_agenda" class="dirinput" style="width:100%;min-height:90px;"></textarea></div>
-    <div style="display:flex;gap:10px;"><button class="btn" onclick="createEvent()">Save event</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>
-    <div id="ev_msg" class="note"></div>`;
-  renderSpeakerBox();
-  $("modal").classList.remove("hidden");
-  if(preset==="meeting"){ const sel=$("ev_loc"); sel.value="Zoom"; evLocChange(); }
-}
-let EV_SPK_CANDIDATES=[], EV_SPK_SEL=new Set();
-function renderSpeakerBox(){
-  const box=$("ev_speakerbox"); if(!box) return;
-  const rows = EV_SPK_CANDIDATES.length
-    ? EV_SPK_CANDIDATES.map((n,i)=>`<label class="creq" style="padding:6px 0;"><input type="checkbox" ${EV_SPK_SEL.has(n)?"checked":""} onchange="toggleSpeaker(${i},this.checked)"><span>${n}</span></label>`).join("")
-    : `<div style="font-size:12px;color:var(--faint);padding:4px 0;">No board members loaded yet — add speakers below.</div>`;
-  box.innerHTML = rows +
-    `<div style="display:flex;gap:8px;margin-top:8px;"><input id="ev_addspk" class="dirinput" style="flex:1;" placeholder="Add another speaker…" onkeydown="if(event.key==='Enter'){event.preventDefault();addSpeaker();}"><button class="btn ghost" style="padding:6px 14px;" onclick="addSpeaker()">Add</button></div>`;
-}
-function toggleSpeaker(i,checked){ const n=EV_SPK_CANDIDATES[i]; if(checked) EV_SPK_SEL.add(n); else EV_SPK_SEL.delete(n); }
-function addSpeaker(){ const el=$("ev_addspk"); const v=(el.value||"").trim(); if(!v) return;
-  if(!EV_SPK_CANDIDATES.includes(v)) EV_SPK_CANDIDATES.push(v); EV_SPK_SEL.add(v); renderSpeakerBox(); }
-function evLocChange(){
-  const v=$("ev_loc").value;
-  $("ev_zoomwrap").classList.toggle("hidden", v!=="Zoom");
-  $("ev_otherwrap").classList.toggle("hidden", v!=="__other");
-}
-function createEvent(){
-  const title=$("ev_title").value.trim(); if(!title){ $("ev_msg").textContent="Title is required."; return; }
-  const start=$("ev_start").value; if(!start){ $("ev_msg").textContent="Start date/time is required."; return; }
-  const locSel=$("ev_loc").value;
-  let location="", location_id=null, zoom_url="";
-  if(locSel==="Zoom"){ location="Zoom"; zoom_url=($("ev_zoom").value||"").trim(); }
-  else if(locSel==="__other"){ location=($("ev_other").value||"").trim(); }
-  else if(locSel){ location=locSel; const l=locByName(locSel); location_id=l?l.id:null; }
-  const e={ id:"e"+Date.now(), title, event_type:$("ev_type").value, is_keystone:false,
-    starts_at:start, ends_at:$("ev_end").value||null, location, location_id, zoom_url,
-    agenda:$("ev_agenda").value.trim(),
-    speakers:[...EV_SPK_SEL].map(n=>({name:n})) };
-  DATA.events=DATA.events||[]; DATA.events.push(e);
-  if(MODE==="live") saveEventLive(e);
+let EVFORM=null;
+function dtLocal(v){ return v?String(v).slice(0,16):""; }
+function dLocal(v){ return v?String(v).slice(0,10):""; }
+function evDbId(e){ return /^\d+$/.test(String(e.id))?Number(e.id):null; }
+function blankEvent(){ return {id:"e"+Date.now(), status:"draft", speakers:[], gallery_images:[], refund_policy:STANDARD_REFUND_POLICY, ce_school:"Sherman College of Chiropractic", ce_mode:"addon", reg_opens:new Date().toISOString()}; }
+function openEventForm(){ if(!canManageEvents())return; EVFORM=blankEvent(); renderEventForm("Create new event"); $("modal").classList.remove("hidden"); }
+function editEvent(id){ if(!canManageEvents())return; const e=(DATA.events||[]).find(x=>String(x.id)===String(id)); if(!e)return; EVFORM=JSON.parse(JSON.stringify(e)); EVFORM.speakers=EVFORM.speakers||[]; EVFORM.gallery_images=EVFORM.gallery_images||[]; renderEventForm("Edit event"); $("modal").classList.remove("hidden"); }
+function duplicateEvent(id){ if(!canManageEvents())return; const e=(DATA.events||[]).find(x=>String(x.id)===String(id)); if(!e)return; EVFORM=JSON.parse(JSON.stringify(e)); EVFORM.id="e"+Date.now(); EVFORM.status="draft"; EVFORM.title=(e.title||"")+" (copy)"; EVFORM.speakers=EVFORM.speakers||[]; EVFORM.gallery_images=EVFORM.gallery_images||[]; renderEventForm("Duplicate event"); $("modal").classList.remove("hidden"); }
+function removeEvent(id){
+  if(!canManageEvents())return;
+  const e=(DATA.events||[]).find(x=>String(x.id)===String(id)); if(!e)return;
+  if(!confirm(`Remove "${e.title||"this event"}"? This cannot be undone.`)) return;
+  DATA.events=(DATA.events||[]).filter(x=>String(x.id)!==String(id));
+  if(MODE==="live"){ const dbid=evDbId(e); if(dbid){ const c=getSb(); if(c) c.from("events").delete().eq("id",dbid); } }
   closeModal(); renderEvents();
+}
+function renderEventForm(titleTxt){
+  const e=EVFORM;
+  const q=s=>String(s==null?"":s).replace(/"/g,"&quot;");
+  const catOpts=EVENT_CATEGORIES.map(c=>`<option value="${c}" ${e.category===c?"selected":""}>${c}</option>`).join("");
+  const tzOpts=[["America/New_York","Eastern"],["America/Chicago","Central"],["America/Denver","Mountain"],["America/Los_Angeles","Pacific"],["America/Phoenix","Arizona"]].map(([v,l])=>`<option value="${v}" ${e.timezone===v?"selected":""}>${l}</option>`).join("");
+  const ceOpts=CE_SCHOOLS.map(s=>`<option value="${s}" ${(e.ce_school||"Sherman College of Chiropractic")===s?"selected":""}>${s}</option>`).join("");
+  const locOpts=['<option value="">Select a training location…</option>']
+    .concat((DATA.locations||[]).map(l=>{const lbl=locLabel(l),r=locResolve(l);return `<option value="${q(lbl)}" ${e.location===lbl?"selected":""}>${lbl}${r.city?` — ${r.city}, ${r.state}`:""}</option>`;}))
+    .concat([`<option value="__add" ${e._newloc?"selected":""}>＋ Add a location…</option>`]).join("");
+  const isVirtual=!!(e.zoom_url&&String(e.zoom_url).trim());
+  $("modalBody").innerHTML=`
+    <h2 style="margin:0 0 4px;text-align:left;">${titleTxt}</h2>
+    <div style="font-size:12px;color:var(--faint);margin-bottom:14px;">One event = one instance (its own dates, location, speakers, pricing). Feeds the public website.</div>
+    <div class="field"><label>Category *</label><select id="ev_category" class="dirinput" style="width:100%;"><option value="">Choose a category…</option>${catOpts}</select></div>
+    <div class="field"><label>Title *</label><input id="ev_title" class="dirinput" style="width:100%;" value="${q(e.title)}"></div>
+    <div class="field"><label>Subtitle <span style="color:var(--faint);">(will auto-populate if left blank)</span></label><input id="ev_subtitle" class="dirinput" style="width:100%;" value="${q(e.subtitle)}"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <div class="field" style="flex:1;min-width:190px;"><label>Starts *</label><input id="ev_start" type="datetime-local" class="dirinput" style="width:100%;" value="${dtLocal(e.starts_at)}"></div>
+      <div class="field" style="flex:1;min-width:190px;"><label>Ends</label><input id="ev_end" type="datetime-local" class="dirinput" style="width:100%;" value="${dtLocal(e.ends_at)}"></div>
+      <div class="field" style="min-width:150px;"><label>Timezone</label><select id="ev_tz" class="dirinput" style="width:100%;">${tzOpts}</select></div>
+    </div>
+    <div class="field"><label>Event description *</label><textarea id="ev_desc" class="dirinput" style="width:100%;min-height:90px;">${e.description||""}</textarea></div>
+    <div class="field"><label>Agenda * <span style="color:var(--faint);">— if multiple speakers, indicate who teaches each session</span></label><textarea id="ev_agenda" class="dirinput" style="width:100%;min-height:90px;">${e.agenda||""}</textarea><div style="font-size:11px;color:var(--faint);margin-top:4px;">Word/PDF upload &amp; auto-parsing come in the next pass — paste the agenda here for now.</div></div>
+    <div class="evsec-h">Speakers</div>
+    <div id="ev_spkbox"></div>
+    <div class="evsec-h" style="margin-top:12px;">Pricing</div>
+    <div class="field"><label>Full event price *</label><input id="ev_price" type="number" step="any" class="dirinput" style="width:160px;" value="${e.price!=null?e.price:""}"><div style="font-size:11px;color:var(--gold2);margin-top:4px;">Member pricing derives automatically — never typed here.</div></div>
+    <label class="creq" style="padding:4px 0;"><input type="checkbox" id="ev_eb" ${e.early_bird?"checked":""} onchange="evEBToggle()"><span>Early-bird pricing</span></label>
+    <div id="ev_ebwrap" class="${e.early_bird?"":"hidden"}" style="display:flex;gap:10px;flex-wrap:wrap;">
+      <div class="field" style="min-width:150px;"><label>Early-bird price</label><input id="ev_ebprice" type="number" step="any" class="dirinput" style="width:150px;" value="${e.early_bird_price!=null?e.early_bird_price:""}"></div>
+      <div class="field" style="min-width:210px;"><label>Available until</label><input id="ev_ebuntil" type="datetime-local" class="dirinput" style="width:220px;" value="${dtLocal(e.early_bird_until)}"></div>
+    </div>
+    <div class="evsec-h" style="margin-top:12px;">CE credits</div>
+    <label class="creq" style="padding:4px 0;"><input type="checkbox" id="ev_ce" ${e.ce_credits?"checked":""} onchange="evCEToggle()"><span>This event includes CE credits</span></label>
+    <div id="ev_cewrap" class="${e.ce_credits?"":"hidden"}">
+      <div class="field"><label>School offering credits</label><select id="ev_ceschool" class="dirinput" style="width:100%;">${ceOpts}</select></div>
+      <div class="field"><label>CE hours</label><input id="ev_cehours" type="number" step="any" class="dirinput" style="width:130px;" value="${e.ce_hours!=null?e.ce_hours:""}"><div style="font-size:11px;color:var(--faint);margin-top:4px;">Creates/updates the Sherman accreditation for this event.</div></div>
+      <div style="display:flex;gap:16px;margin:6px 0;"><label style="display:flex;gap:6px;align-items:center;font-size:13px;"><input type="radio" name="ev_cemode" value="addon" ${e.ce_mode!=="included"?"checked":""} onchange="evCEToggle()"> Add-on price</label><label style="display:flex;gap:6px;align-items:center;font-size:13px;"><input type="radio" name="ev_cemode" value="included" ${e.ce_mode==="included"?"checked":""} onchange="evCEToggle()"> CE credits included</label></div>
+      <div class="field ${e.ce_mode==="included"?"hidden":""}" id="ev_cepricewrap"><label>Add-on price</label><input id="ev_ceprice" type="number" step="any" class="dirinput" style="width:150px;" value="${e.ce_price!=null?e.ce_price:""}"></div>
+    </div>
+    <div class="evsec-h" style="margin-top:12px;">Location</div>
+    <div class="field"><label>Training location</label><select id="ev_loc" class="dirinput" style="width:100%;" onchange="evLocSelChange()" ${isVirtual?"disabled":""}>${locOpts}</select></div>
+    <div id="ev_newlocwrap" class="${e._newloc?"":"hidden"}">
+      <div class="field"><label>Facility name (hotel / event space / clinic)</label><input id="ev_newloc_name" class="dirinput" style="width:100%;" value="${q(e._newloc&&e._newloc.name)}"></div>
+      <div class="field"><label>Physical address</label><input id="ev_newloc_addr" class="dirinput" style="width:100%;" value="${q(e._newloc&&e._newloc.address)}"></div>
+      <div class="field"><label>Event-space highlight <span style="color:var(--faint);">(short venue sell)</span></label><textarea id="ev_newloc_hl" class="dirinput" style="width:100%;min-height:50px;">${(e._newloc&&e._newloc.highlight)||""}</textarea></div>
+      <div class="field"><label>Venue photo URL</label><input id="ev_newloc_img" class="dirinput" style="width:100%;" placeholder="https://…" value="${q(e._newloc&&(e._newloc.images||[])[0])}"></div>
+    </div>
+    <div id="ev_rbwrap" class="${isVirtual?"hidden":""}">
+      <div style="font-size:12px;color:var(--muted);margin:8px 0 2px;">Room block (optional)</div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <div class="field" style="min-width:160px;"><label>Hotel / property</label><input id="ev_rbhotel" class="dirinput" style="width:100%;" value="${q(e.room_block_hotel)}"></div>
+        <div class="field" style="min-width:120px;"><label>Rate</label><input id="ev_rbrate" class="dirinput" style="width:100%;" value="${q(e.room_block_rate)}"></div>
+        <div class="field" style="min-width:150px;"><label>Book by</label><input id="ev_rbby" type="date" class="dirinput" style="width:100%;" value="${dLocal(e.room_block_by)}"></div>
+      </div>
+    </div>
+    <div class="evsec-h" style="margin-top:12px;">Virtual / Zoom</div>
+    <div class="field"><label>Zoom link <span style="color:var(--faint);">(filling this makes it virtual &amp; disables location + room block)</span></label><input id="ev_zoom" class="dirinput" style="width:100%;" value="${q(e.zoom_url)}" oninput="evZoomToggle()" placeholder="Paste the Zoom link"></div>
+    <div class="evsec-h" style="margin-top:12px;">Logistics</div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <div class="field" style="min-width:130px;"><label>Capacity (max seats)</label><input id="ev_cap" type="number" class="dirinput" style="width:130px;" value="${e.capacity!=null?e.capacity:""}"></div>
+      <div class="field" style="min-width:210px;"><label>Registration opens</label><input id="ev_regopen" type="datetime-local" class="dirinput" style="width:220px;" value="${dtLocal(e.reg_opens)}"></div>
+      <div class="field" style="min-width:210px;"><label>Registration closes</label><input id="ev_regclose" type="datetime-local" class="dirinput" style="width:220px;" value="${dtLocal(e.reg_closes)}"></div>
+    </div>
+    <div class="field"><label>Prerequisites <span style="color:var(--faint);">(display only for now)</span></label><input id="ev_prereq" class="dirinput" style="width:100%;" value="${q(e.prerequisites)}" placeholder="e.g. Requires Fundamental 1"></div>
+    <div class="field"><label>Promo / preview video link</label><input id="ev_video" class="dirinput" style="width:100%;" value="${q(e.video_url)}" placeholder="https://…"></div>
+    <div class="field"><label>Refund / cancellation policy</label><textarea id="ev_refund" class="dirinput" style="width:100%;min-height:70px;">${e.refund_policy||STANDARD_REFUND_POLICY}</textarea></div>
+    <div class="evsec-h" style="margin-top:12px;">Images</div>
+    <div class="field"><label>Primary event image URL <span style="color:var(--faint);">(hero — required to publish)</span></label><input id="ev_primg" class="dirinput" style="width:100%;" value="${q(e.primary_image)}" placeholder="https://…"></div>
+    <div class="field"><label>Additional images <span style="color:var(--faint);">(one URL per line)</span></label><textarea id="ev_gallery" class="dirinput" style="width:100%;min-height:50px;">${(e.gallery_images||[]).join("\n")}</textarea></div>
+    <div class="field"><label>Social share image URL</label><input id="ev_social" class="dirinput" style="width:100%;" value="${q(e.social_image)}" placeholder="https://…"></div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px;"><button class="btn ghost" onclick="saveEvent('draft')">Save as draft</button><button class="btn" onclick="saveEvent('published')">Publish live</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>
+    <div id="ev_msg" class="note"></div>`;
+  renderEvSpeakers();
+}
+function renderEvSpeakers(){
+  const box=$("ev_spkbox"); if(!box) return;
+  const rows=(EVFORM.speakers||[]).map((s,i)=>`
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:6px;">
+      <div style="flex:1;min-width:150px;"><b>${s.name}</b>${s.credentials?`, ${s.credentials}`:""}${s.guest?' <span class="pill gold" style="font-size:9px;">Guest</span>':""}${s.do_homework?' <span class="pill info" style="font-size:9px;">Bio: homework</span>':""}</div>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="radio" name="ev_keynote" ${s.is_keynote?"checked":""} onchange="evSpkKeynote(${i})"> Keynote</label>
+      <label style="font-size:12px;display:flex;align-items:center;gap:4px;"><input type="checkbox" ${s.do_homework?"checked":""} onchange="evSpkHomework(${i},this.checked)"> Do homework</label>
+      <button class="btn ghost" style="padding:3px 9px;font-size:11px;" onclick="evSpkRemove(${i})">✕</button>
+    </div>`).join("");
+  box.innerHTML=`${rows}
+    <div style="position:relative;margin-top:6px;">
+      <input id="ev_spksearch" class="dirinput" style="width:100%;" placeholder="Add speaker — search the directory…" autocomplete="off" oninput="evSpkResults()" onfocus="evSpkResults()">
+      <div id="ev_spkresults" style="display:none;"></div>
+    </div>
+    <button class="btn ghost" style="padding:6px 12px;margin-top:8px;" onclick="evGuestToggle()">＋ Add a guest speaker</button>
+    <div id="ev_guestbox" class="hidden" style="border:1px dashed var(--line2);border-radius:10px;padding:10px;margin-top:8px;">
+      <div class="field"><label>Name</label><input id="gs_name" class="dirinput" style="width:100%;"></div>
+      <div class="field"><label>Credentials</label><input id="gs_cred" class="dirinput" style="width:100%;" placeholder="e.g. DC, DACNB"></div>
+      <div class="field"><label>Title / role</label><input id="gs_title" class="dirinput" style="width:100%;"></div>
+      <div class="field"><label>Bio <span style="color:var(--faint);">(or check "do homework" to have it written on publish)</span></label><textarea id="gs_bio" class="dirinput" style="width:100%;min-height:56px;"></textarea></div>
+      <div class="field"><label>Photo URL</label><input id="gs_photo" class="dirinput" style="width:100%;" placeholder="https://…"></div>
+      <label class="creq" style="padding:4px 0;"><input type="checkbox" id="gs_hw"><span>Do homework and create a dynamic bio on publish</span></label>
+      <div style="display:flex;gap:8px;margin-top:6px;"><button class="btn" style="padding:6px 12px;" onclick="evAddGuest()">Add guest speaker</button><button class="btn ghost" style="padding:6px 12px;" onclick="evGuestToggle()">Cancel</button></div>
+    </div>`;
+}
+function evSpkResults(){
+  const box=$("ev_spkresults"); if(!box) return;
+  const q=($("ev_spksearch").value||"").toLowerCase().trim();
+  if(!q){ box.style.display="none"; box.innerHTML=""; return; }
+  const chosen=new Set((EVFORM.speakers||[]).map(s=>String(s.person_id||"")));
+  const matches=(DATA.people||[]).filter(p=>((p.first_name||"")+" "+(p.last_name||"")+" "+(p.credentials||"")).toLowerCase().includes(q) && !chosen.has(String(p.id))).slice(0,8);
+  box.style.cssText="position:absolute;left:0;right:0;top:calc(100% + 2px);z-index:60;background:var(--panel,#0f1a30);border:1px solid var(--line2,#2a3c60);border-radius:10px;max-height:220px;overflow:auto;box-shadow:0 12px 30px rgba(0,0,0,.5);display:block;";
+  box.innerHTML=matches.length?matches.map(p=>`<div style="padding:9px 12px;cursor:pointer;font-size:13px;" onmouseover="this.style.background='rgba(255,255,255,.06)'" onmouseout="this.style.background=''" onclick="evSpkPick('${p.id}')">Dr. ${p.first_name} ${p.last_name}${p.credentials?", "+p.credentials:""}</div>`).join(""):`<div style="padding:9px 12px;font-size:13px;color:var(--muted);">No match — use "Add a guest speaker"</div>`;
+}
+function evSpkPick(pid){
+  const p=(DATA.people||[]).find(x=>String(x.id)===String(pid)); if(!p) return;
+  EVFORM.speakers=EVFORM.speakers||[];
+  EVFORM.speakers.push({person_id:p.id, name:`Dr. ${p.first_name} ${p.last_name}`, credentials:p.credentials||"", bio:p.bio||"", photo:p.photo_url||"", is_keynote:false, do_homework:false});
+  renderEvSpeakers();
+}
+function evGuestToggle(){ const b=$("ev_guestbox"); if(b) b.classList.toggle("hidden"); }
+function evAddGuest(){
+  const nm=($("gs_name").value||"").trim(); if(!nm){ return; }
+  EVFORM.speakers=EVFORM.speakers||[];
+  EVFORM.speakers.push({name:nm, credentials:($("gs_cred").value||"").trim(), speaker_title:($("gs_title").value||"").trim(), bio:($("gs_bio").value||"").trim(), photo:($("gs_photo").value||"").trim(), do_homework:$("gs_hw").checked, is_keynote:false, guest:true});
+  renderEvSpeakers();
+}
+function evSpkKeynote(i){ (EVFORM.speakers||[]).forEach((s,j)=>s.is_keynote=(j===i)); renderEvSpeakers(); }
+function evSpkHomework(i,v){ if(EVFORM.speakers[i]) EVFORM.speakers[i].do_homework=v; }
+function evSpkRemove(i){ EVFORM.speakers.splice(i,1); renderEvSpeakers(); }
+function evEBToggle(){ const w=$("ev_ebwrap"); if(w) w.classList.toggle("hidden", !$("ev_eb").checked); }
+function evCEToggle(){ const on=$("ev_ce").checked; const w=$("ev_cewrap"); if(w) w.classList.toggle("hidden",!on); const mode=(document.querySelector('input[name="ev_cemode"]:checked')||{}).value; const pw=$("ev_cepricewrap"); if(pw) pw.classList.toggle("hidden", mode==="included"); }
+function evLocSelChange(){ const v=$("ev_loc").value; const w=$("ev_newlocwrap"); if(w) w.classList.toggle("hidden", v!=="__add"); }
+function evZoomToggle(){ const virt=(($("ev_zoom").value||"").trim()!==""); const loc=$("ev_loc"); if(loc) loc.disabled=virt; const nl=$("ev_newlocwrap"); if(nl&&virt) nl.classList.add("hidden"); const rb=$("ev_rbwrap"); if(rb) rb.classList.toggle("hidden", virt); }
+function collectEventForm(){
+  const g=id=>{const el=$(id);return el?el.value:"";};
+  const num=id=>{const v=g(id);return v===""?null:Number(v);};
+  const e=EVFORM;
+  e.category=g("ev_category"); e.event_type=e.category; e.title=g("ev_title").trim(); e.subtitle=g("ev_subtitle").trim();
+  e.starts_at=g("ev_start")||null; e.ends_at=g("ev_end")||null; e.timezone=g("ev_tz");
+  e.description=g("ev_desc").trim(); e.agenda=g("ev_agenda").trim();
+  e.price=num("ev_price");
+  e.early_bird=!!($("ev_eb")&&$("ev_eb").checked); e.early_bird_price=num("ev_ebprice"); e.early_bird_until=g("ev_ebuntil")||null;
+  e.ce_credits=!!($("ev_ce")&&$("ev_ce").checked); e.ce_school=g("ev_ceschool"); e.ce_mode=(document.querySelector('input[name="ev_cemode"]:checked')||{}).value||"addon"; e.ce_price=num("ev_ceprice"); e.ce_hours=num("ev_cehours");
+  e.capacity=num("ev_cap");
+  e.reg_opens=g("ev_regopen")||null; e.reg_closes=g("ev_regclose")||null;
+  e.prerequisites=g("ev_prereq").trim(); e.video_url=g("ev_video").trim(); e.refund_policy=g("ev_refund").trim();
+  e.primary_image=g("ev_primg").trim(); e.social_image=g("ev_social").trim();
+  e.gallery_images=(g("ev_gallery")||"").split("\n").map(s=>s.trim()).filter(Boolean);
+  e.zoom_url=g("ev_zoom").trim();
+  const locSel=g("ev_loc");
+  if(locSel==="__add"){ e._newloc={name:g("ev_newloc_name").trim(),address:g("ev_newloc_addr").trim(),highlight:g("ev_newloc_hl").trim(),images:(g("ev_newloc_img").trim()?[g("ev_newloc_img").trim()]:[])}; e.location=e._newloc.name; e.location_id=null; }
+  else if(locSel){ e.location=locSel; const l=locByName(locSel); e.location_id=l?l.id:null; e._newloc=null; }
+  else if(!e.zoom_url){ e.location=""; e.location_id=null; e._newloc=null; }
+  e.room_block_hotel=g("ev_rbhotel").trim(); e.room_block_rate=g("ev_rbrate").trim(); e.room_block_by=g("ev_rbby")||null;
+  if(!e.reg_opens) e.reg_opens=new Date().toISOString();
+  if(!e.reg_closes && e.starts_at) e.reg_closes=String(e.starts_at).slice(0,10)+"T23:59";
+}
+function saveEvent(status){
+  collectEventForm();
+  const e=EVFORM;
+  if(!e.category){ $("ev_msg").textContent="Category is required."; return; }
+  if(!e.title){ $("ev_msg").textContent="Title is required."; return; }
+  if(!e.starts_at){ $("ev_msg").textContent="Start date/time is required."; return; }
+  if(status==="published" && !e.primary_image){ $("ev_msg").textContent="A primary event image is required to publish. You can Save as draft without it."; return; }
+  e.status=status;
+  const existing=(DATA.events||[]).find(x=>String(x.id)===String(e.id) && x!==e);
+  if(existing){ Object.assign(existing,e); if(MODE==="live") updateEventLive(existing); }
+  else { DATA.events=DATA.events||[]; DATA.events.push(e); if(MODE==="live"){ if(evDbId(e)) updateEventLive(e); else saveEventLive(e); } }
+  closeModal(); renderEvents();
+}
+function eventRow(e){
+  return {title:e.title,category:e.category,event_type:e.category,subtitle:e.subtitle||null,starts_at:e.starts_at||null,ends_at:e.ends_at||null,timezone:e.timezone||null,description:e.description||null,agenda:e.agenda||null,price:e.price,early_bird:!!e.early_bird,early_bird_price:e.early_bird_price,early_bird_until:e.early_bird_until||null,ce_credits:!!e.ce_credits,ce_school:e.ce_school||null,ce_mode:e.ce_mode||null,ce_price:e.ce_price,capacity:e.capacity,reg_opens:e.reg_opens||null,reg_closes:e.reg_closes||null,prerequisites:e.prerequisites||null,video_url:e.video_url||null,refund_policy:e.refund_policy||null,primary_image:e.primary_image||null,gallery_images:e.gallery_images||null,social_image:e.social_image||null,room_block_hotel:e.room_block_hotel||null,room_block_rate:e.room_block_rate||null,room_block_by:e.room_block_by||null,status:e.status||"draft",location:e.location||null,location_id:e.location_id||null,zoom_url:e.zoom_url||null,is_keystone:!!e.is_keystone,created_by:CTX.member_id||null};
+}
+async function evEnsureNewLoc(client,e){
+  if(e._newloc && e._newloc.name){ const {data:ld}=await client.from("locations").insert({name:e._newloc.name,address:e._newloc.address||null,highlight:e._newloc.highlight||null,images:e._newloc.images||null,loc_type:"venue",active:true}).select().single(); if(ld){ e.location_id=ld.id; e.location=e._newloc.name; e._newloc=null; DATA.locations=DATA.locations||[]; DATA.locations.push(ld); } }
+}
+async function syncEventSpeakers(client,eventId,e){
+  const rows=[];
+  for(const s of (e.speakers||[])){
+    let pid=s.person_id||null;
+    if(!pid && s.guest && s.name){
+      const parts=s.name.replace(/^Dr\.?\s+/i,"").trim().split(/\s+/); const fn=parts[0]||s.name; const ln=parts.slice(1).join(" ")||"";
+      const {data:pd}=await client.from("people").insert({first_name:fn,last_name:ln,credentials:s.credentials||null,contact_type:"guest_speaker",bio:s.bio||null,photo_url:s.photo||null}).select().single();
+      if(pd){ pid=pd.id; s.person_id=pid; }
+    }
+    rows.push({event_id:eventId,person_id:pid,name:s.name,speaker_title:s.speaker_title||null,note:s.speaker_title||null,is_keynote:!!s.is_keynote,do_homework:!!s.do_homework});
+  }
+  if(rows.length) await client.from("event_speakers").insert(rows);
 }
 async function saveEventLive(e){
   try{ const client=getSb(); if(!client) return;
-    const {data,error}=await client.from("events").insert(
-      {title:e.title,event_type:e.event_type,is_keystone:e.is_keystone,starts_at:e.starts_at,ends_at:e.ends_at,location:e.location,location_id:e.location_id,zoom_url:e.zoom_url,agenda:e.agenda,created_by:CTX.member_id||null}).select().single();
-    if(!error&&data){ e.id=data.id; if(e.speakers&&e.speakers.length) await client.from("event_speakers").insert(e.speakers.map(s=>({event_id:data.id,name:s.name}))); }
+    await evEnsureNewLoc(client,e);
+    const {data,error}=await client.from("events").insert(eventRow(e)).select().single();
+    if(error){ console.warn("event save failed",error); return; }
+    e.id=data.id;
+    await syncEventSpeakers(client,data.id,e);
+    await evEnsureAccreditation(client,e);
   }catch(err){ console.warn("event save failed",err); }
+}
+async function updateEventLive(e){
+  try{ const client=getSb(); if(!client) return; const id=evDbId(e); if(!id){ return saveEventLive(e); }
+    await evEnsureNewLoc(client,e);
+    await client.from("events").update(eventRow(e)).eq("id",id);
+    await client.from("event_speakers").delete().eq("event_id",id);
+    await syncEventSpeakers(client,id,e);
+    await evEnsureAccreditation(client,e);
+  }catch(err){ console.warn("event update failed",err); }
+}
+async function evEnsureAccreditation(client,e){
+  if(!e.ce_credits) return;
+  const eid=evDbId(e); if(!eid) return;
+  const sc=(e.ce_school||"").toLowerCase();
+  const slug = sc.includes("life")?"life":sc.includes("palmer")?"palmer":"sherman";
+  const {data:body}=await client.from("credentialing_bodies").select("id").eq("slug",slug).maybeSingle();
+  if(!body) return;
+  const {data:existing}=await client.from("accreditations").select("id").eq("event_id",eid).maybeSingle();
+  const row={event_id:eid, credentialing_body_id:body.id, ce_hours:e.ce_hours||null, delivery_mode:"live"};
+  if(existing){ await client.from("accreditations").update(row).eq("id",existing.id); }
+  else { await client.from("accreditations").insert({...row, status:"draft"}); }
+}
+// ---- Registrations, attendance & CE issuance (admin) ----
+function money(c){ return (c==null||c==="")?"—":"$"+(Number(c)/100).toFixed(2); }
+function regsForEvent(eid){ return (DATA.registrations||[]).filter(r=>String(r.event_id)===String(eid)); }
+function regsForPerson(pid){ return (DATA.registrations||[]).filter(r=>String(r.person_id)===String(pid)); }
+function completionsForPerson(pid){ return (DATA.completions||[]).filter(c=>String(c.person_id)===String(pid) && !c.revoked_at); }
+function sessionsForEvent(eid){ return (DATA.eventSessions||[]).filter(s=>String(s.event_id)===String(eid)).sort((a,b)=>(a.sort||0)-(b.sort||0)); }
+function accForEvent(eid){ return (DATA.accreditations||[]).find(a=>String(a.event_id)===String(eid)); }
+function sessAtt(pid,sid){ return (DATA.sessionAttendance||[]).find(x=>String(x.person_id)===String(pid)&&String(x.session_id)===String(sid)); }
+function payBadge(st){ const m={paid:'ok',pending:'warn',refunded:'',failed:'warn'}; return `<span class="pill ${m[st]||'info'}" style="font-size:10px;">${st||"—"}</span>`; }
+function hhmm(iso){ return iso?new Date(iso).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}):""; }
+function openEventRegs(eid){
+  if(!canManageEvents())return;
+  const e=(DATA.events||[]).find(x=>String(x.id)===String(eid)); if(!e)return;
+  const regs=regsForEvent(eid), sessions=sessionsForEvent(eid), acc=accForEvent(eid);
+  const ceInfo = e.ce_credits ? (acc?`<span class="pill ok" style="font-size:10px;">CE · ${acc.body_name||"Sherman"}${acc.ce_hours?" · "+acc.ce_hours+"h":""} · ${acc.status}</span>`:'<span class="pill warn" style="font-size:10px;">CE checked — no accreditation yet (edit the event)</span>') : "";
+  const sessHead = sessions.map(s=>`<th style="font-size:11px;padding:4px 6px;">${s.title||(s.starts_at?new Date(s.starts_at).toLocaleDateString():"Session")}${s.ce_hours?` (${s.ce_hours}h)`:""}</th>`).join("");
+  const rows = regs.map(r=>{
+    const inb=r.checked_in_at?`<span class="pill ok" style="font-size:10px;">In ${hhmm(r.checked_in_at)}</span>`:`<button class="btn ghost" style="padding:3px 9px;font-size:11px;" onclick="regCheckIn('${r.id}')">Check in</button>`;
+    const cells=sessions.map(s=>{ const a=sessAtt(r.person_id,s.id);
+      let inner; if(a&&a.checked_in_at){ inner=`${hhmm(a.checked_in_at)}${a.checked_out_at?"–"+hhmm(a.checked_out_at):`<br><button class="btn ghost" style="padding:2px 7px;font-size:10px;" onclick="sessCheck('${r.id}','${r.person_id}','${s.id}','out')">out</button>`}`; }
+      else { inner=`<button class="btn ghost" style="padding:2px 7px;font-size:10px;" onclick="sessCheck('${r.id}','${r.person_id}','${s.id}','in')">in</button>`; }
+      return `<td style="padding:4px 6px;font-size:11px;text-align:center;">${inner}</td>`; }).join("");
+    return `<tr style="border-top:1px solid var(--line);">
+      <td style="padding:6px;">${r.person_id?`<a class="namelink" onclick="closeModal();openContact('${r.person_id}')">${r.full_name||"—"}</a>`:(r.full_name||"—")}<div style="font-size:11px;color:var(--muted);">${r.email||""}</div></td>
+      <td style="padding:6px;">${money(r.price_paid_cents)} ${payBadge(r.payment_status)}${r.discount_applied?`<div style="font-size:10px;color:var(--gold2);">${r.discount_applied}</div>`:""}</td>
+      <td style="padding:6px;">${inb}</td>${cells}</tr>`;
+  }).join("");
+  const collected=regs.reduce((s,r)=>s+(r.payment_status==="paid"?(r.price_paid_cents||0):0),0);
+  $("modalBody").innerHTML=`
+    <h2 style="margin:0 0 4px;text-align:left;">${e.title} — registrations</h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center;"><span class="pill info">${regs.length} registered</span><span class="pill ok">${money(collected)} collected</span>${ceInfo}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"><button class="btn ghost" style="padding:5px 11px;font-size:12px;" onclick="addEventSession('${eid}')">＋ Add session / day</button>${e.ce_credits&&acc?`<button class="btn" style="padding:5px 11px;font-size:12px;" onclick="issueCE('${eid}')">Issue CE for fully attended</button>`:""}</div>
+    ${regs.length?`<div style="overflow:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="color:var(--muted);font-size:11px;text-align:left;"><th style="padding:6px;">Registrant</th><th style="padding:6px;">Payment</th><th style="padding:6px;">Event check-in</th>${sessHead}</tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="empty glass pad">No registrations yet — they arrive from the website checkout (Stripe), recorded here.</div>'}
+    <div style="display:flex;justify-content:flex-end;margin-top:14px;"><button class="btn ghost" onclick="openEvent('${eid}')">← Back to event</button></div>`;
+  $("modal").classList.remove("hidden");
+}
+function regCheckIn(regId){
+  const r=(DATA.registrations||[]).find(x=>String(x.id)===String(regId)); if(!r)return;
+  r.checked_in_at=new Date().toISOString(); r.checkin_method="admin";
+  if(MODE==="live"){ const c=getSb(); if(c) c.from("event_registrations").update({checked_in_at:r.checked_in_at,checkin_method:"admin"}).eq("id",r.id); }
+  openEventRegs(r.event_id);
+}
+function sessCheck(regId,personId,sessionId,which){
+  let a=sessAtt(personId,sessionId); const now=new Date().toISOString();
+  if(!a){ a={id:"sa"+Date.now(),person_id:personId,registration_id:regId,session_id:sessionId,method:"admin"}; DATA.sessionAttendance=DATA.sessionAttendance||[]; DATA.sessionAttendance.push(a); }
+  if(which==="in") a.checked_in_at=now; else a.checked_out_at=now;
+  if(MODE==="live"){ const c=getSb(); if(c) c.from("session_attendance").upsert({person_id:personId,registration_id:regId,session_id:sessionId,checked_in_at:a.checked_in_at||null,checked_out_at:a.checked_out_at||null,method:"admin"},{onConflict:"person_id,session_id"}); }
+  const s=(DATA.eventSessions||[]).find(x=>String(x.id)===String(sessionId)); openEventRegs(s?s.event_id:regId);
+}
+function addEventSession(eid){
+  if(!canManageEvents())return;
+  const title=prompt("Session / day title (e.g. Day 1 — Saturday):"); if(title===null)return;
+  const dateStr=prompt("Date (YYYY-MM-DD):",new Date().toISOString().slice(0,10)); if(dateStr===null)return;
+  const hrs=prompt("CE hours for this session:","8");
+  const s={id:"es"+Date.now(),event_id:(/^\d+$/.test(String(eid))?Number(eid):eid),title:(title||"").trim(),starts_at:dateStr?dateStr+"T09:00":null,ce_hours:hrs?Number(hrs):null,sort:sessionsForEvent(eid).length};
+  DATA.eventSessions=DATA.eventSessions||[]; DATA.eventSessions.push(s);
+  if(MODE==="live"){ const c=getSb(); if(c) c.from("event_sessions").insert({event_id:s.event_id,title:s.title,starts_at:s.starts_at,ce_hours:s.ce_hours,sort:s.sort}).select().single().then(({data})=>{ if(data) s.id=data.id; }); }
+  openEventRegs(eid);
+}
+function issueCE(eid){
+  if(!canManageEvents())return;
+  const acc=accForEvent(eid); if(!acc){ alert("No accreditation on this event yet — edit the event's CE section first."); return; }
+  const regs=regsForEvent(eid), sessions=sessionsForEvent(eid);
+  const attended=regs.filter(r=>r.person_id && (sessions.length ? sessions.every(s=>{ const a=sessAtt(r.person_id,s.id); return a&&a.checked_in_at; }) : !!r.checked_in_at));
+  if(!attended.length){ alert("No fully-attended registrants yet."); return; }
+  if(!confirm(`Issue CE certificates to ${attended.length} fully-attended registrant(s)?`)) return;
+  const year=new Date().getFullYear(), bodyShort=(acc.body_slug||"CE").toUpperCase();
+  let seq=(DATA.completions||[]).filter(c=>String(c.certificate_number||"").includes("-"+year+"-")).length;
+  attended.forEach(r=>{
+    if((DATA.completions||[]).some(c=>String(c.person_id)===String(r.person_id)&&String(c.accreditation_id)===String(acc.id))) return;
+    seq++; const cert=`CCI-${bodyShort}-${year}-${String(seq).padStart(4,'0')}`;
+    const comp={id:"cp"+Date.now()+seq,person_id:r.person_id,accreditation_id:acc.id,event_id:(/^\d+$/.test(String(eid))?Number(eid):eid),ce_hours:acc.ce_hours||null,certificate_number:cert,issued_at:new Date().toISOString(),evidence:{registration_id:r.id,attended:true}};
+    DATA.completions=DATA.completions||[]; DATA.completions.push(comp);
+    if(MODE==="live"){ const c=getSb(); if(c) c.from("completions").insert({person_id:comp.person_id,accreditation_id:comp.accreditation_id,event_id:comp.event_id,ce_hours:comp.ce_hours,certificate_number:cert,evidence:comp.evidence}); }
+  });
+  openEventRegs(eid);
 }
 
 // ================= REPORTS =================
@@ -2318,7 +2619,8 @@ function renderLeads(){
   $("page-leads").innerHTML=`
     <div class="topline"><div><h1>Leads &amp; Contacts</h1><div class="greet">Everyone we talk to — ${all.length} contacts. Members flow to the Members tab automatically.</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        ${canManageMembers()?`<button class="btn" onclick="openMemberForm()">＋ Add contact</button>`:""}
+        ${canAddLead()?`<button class="btn" onclick="openLeadForm()">＋ Add lead</button>`:""}
+        ${canManageMembers()?`<button class="btn ghost" onclick="openMemberForm()">＋ Full record</button>`:""}
         <button class="btn ghost" onclick="exportLeads()">⤓ Export</button>
       </div></div>
     <div class="segwrap">${seg('all','All ('+c.all+')')}${seg('active','Active ('+c.active+')')}${seg('expired','Expired ('+c.expired+')')}${seg('never','Prospects ('+c.never+')')}</div>
@@ -2614,6 +2916,7 @@ function peopleRow(f){ return {
   first_name:f.first_name,last_name:f.last_name,credentials:f.credentials||null,title:f.title||null,
   email:f.email||null,personal_phone:f.personal_phone||null,mobile_phone:f.mobile_phone||null,office_phone:f.office_phone||null,
   practice_name:f.practice_name||null,practice_address:f.practice_address||null,practice_phone:f.practice_phone||null,practice_website:f.practice_website||null,
+  practice_city:f.practice_city||null,practice_state:f.practice_state||null,practice_zip:f.practice_zip||null,
   alma_mater:f.alma_mater||null,grad_year:f.grad_year,npi:f.npi||null,
   contact_type:f.contact_type||null,school:f.school||null,school_id:f.school_id||null,techniques:f.techniques||[],membership_status:f.membership_status||'never',instructor_status:f.instructor_status||'none',
   member_since:f.member_since,membership_expires:f.membership_expires,notes:f.notes||null}; }
@@ -2624,6 +2927,46 @@ async function saveMemberLive(p){
     p.dbid=data.id;
     if(p.roles&&p.roles.length) await client.from("person_roles").insert(p.roles.map(r=>({person_id:data.id,role_key:r.role_key,committee_id:r.committee_id||null,instructor_level:r.instructor_level||null})));
   }catch(e){ console.warn("member save failed",e); }
+}
+// Anyone with back-end access can log a lead (not just membership managers)
+function canAddLead(){ return ["executive_director","administrator","board_member","committee_chair","committee_cochair"].includes(CTX.role); }
+function openLeadForm(){
+  if(!canAddLead()) return;
+  const fld=(id,label,type,ph)=>`<div class="field"><label>${label}</label><input id="${id}" ${type?`type="${type}"`:""} class="dirinput" style="width:100%;" ${ph?`placeholder="${ph}"`:""}></div>`;
+  $("modalBody").innerHTML=`
+    <h2 style="margin:0 0 4px;text-align:left;">Add a lead</h2>
+    <div style="font-size:12px;color:var(--faint);margin-bottom:14px;">Quick entry for a new contact. Saved as a prospect — they'll appear under Leads &amp; Contacts.</div>
+    <div style="display:flex;gap:10px;">${fld("ld_first","First name *")}${fld("ld_last","Last name *")}</div>
+    ${fld("ld_cred","Credentials","","e.g. DC")}
+    <div class="field"><label>Type</label><select id="ld_type" class="dirinput" style="width:100%;"><option value="doctor">Doctor</option><option value="student">Student</option></select></div>
+    <div class="evsec-h" style="margin-top:6px;">Practice</div>
+    ${fld("ld_practice","Practice name")}
+    ${fld("ld_addr","Street address")}
+    <div style="display:flex;gap:10px;">${fld("ld_city","City")}${fld("ld_state","State")}${fld("ld_zip","Zip")}</div>
+    <div class="field"><label>Technique(s) practiced <span style="color:var(--faint);">(what they practice)</span></label>${PRACTICE_TYPES.map(t=>`<label class="creq" style="padding:4px 0;"><input type="checkbox" class="ld_tech" value="${t}"><span>${t}</span></label>`).join("")}</div>
+    <div class="evsec-h" style="margin-top:6px;">Contact</div>
+    <div style="display:flex;gap:10px;">${fld("ld_office","Office phone")}${fld("ld_mobile","Mobile")}</div>
+    ${fld("ld_email","Email","email")}
+    ${fld("ld_web","Website","","https://…")}
+    <div class="field"><label>Notes</label><textarea id="ld_notes" class="dirinput" style="width:100%;min-height:60px;" placeholder="How we met, what they're interested in…"></textarea></div>
+    <div style="display:flex;gap:10px;"><button class="btn" onclick="saveLead()">Save lead</button><button class="btn ghost" onclick="closeModal()">Cancel</button></div>
+    <div id="ld_msg" class="note"></div>`;
+  $("modal").classList.remove("hidden");
+}
+function saveLead(){
+  if(!canAddLead()) return;
+  const g=id=>{const el=$(id);return el?el.value.trim():"";};
+  const first=g("ld_first"), last=g("ld_last");
+  if(!first||!last){ const m=$("ld_msg"); if(m) m.textContent="First and last name are required."; return; }
+  const f={ first_name:first, last_name:last, credentials:g("ld_cred"), email:g("ld_email"),
+    mobile_phone:g("ld_mobile"), office_phone:g("ld_office"), practice_name:g("ld_practice"), practice_address:g("ld_addr"),
+    practice_city:g("ld_city"), practice_state:g("ld_state"), practice_zip:g("ld_zip"), practice_website:g("ld_web"),
+    contact_type:($("ld_type")&&$("ld_type").value)||"doctor", techniques:[...document.querySelectorAll(".ld_tech:checked")].map(i=>i.value),
+    membership_status:"never", instructor_status:"none", notes:g("ld_notes") };
+  const p={ id:"p"+Date.now(), ...f, cert_level:"none", target_cert_level:null, cert_interest:false, roles:[], progress:{} };
+  DATA.people=DATA.people||[]; DATA.people.push(p);
+  if(MODE==="live") saveMemberLive(p);
+  closeModal(); LEADSTATUS="never"; renderLeads(); openContact(p.id);
 }
 async function updateMemberLive(p){
   try{ const client=getSb(); if(!client) return;
@@ -2962,6 +3305,10 @@ function openContact(pid){
   const resHtml=resAll.length?`<div class="evsec"><div class="evsec-h">Research</div><div class="evsec-b">${resAll.map(r=>`<div class="drow"><span class="dval">${r.name}</span><span class="dlab" style="min-width:auto;">${resAsPI.includes(r)?"Principal investigator":"Co-investigator"}${r.published?" · published":" · "+r.status}</span></div>`).join("")}</div></div>`:"";
   const cnotes=(DATA.notesByPerson&&DATA.notesByPerson[p.id])||[];
   const cnotesHtml=`<div class="evsec"><div class="evsec-h">Notes (running log)</div><div class="evsec-b">${cnotes.slice().reverse().map(n=>`<div style="border-top:1px solid var(--line);padding:7px 0;font-size:13px;"><div style="white-space:pre-wrap;">${n.text}</div><div style="font-size:11px;color:var(--muted);margin-top:2px;">${n.by_name||""}${n.at?" · "+new Date(n.at).toLocaleString():""}</div></div>`).join("")||'<div style="color:var(--muted);font-size:12px;">No notes yet.</div>'}${canAddNote()?`<div style="margin-top:8px;"><textarea id="cnote_${p.id}" class="dirinput" style="width:100%;min-height:50px;" placeholder="Add a note…"></textarea><div style="text-align:right;margin-top:6px;"><button class="btn ghost" style="padding:5px 12px;" onclick="addContactNote('${p.id}')">Add note</button></div></div>`:""}</div></div>`;
+  const myRegs=regsForPerson(p.id);
+  const regHtml=myRegs.length?`<div class="evsec"><div class="evsec-h">Registrations &amp; payments</div><div class="evsec-b">${myRegs.map(r=>{ const ev=(DATA.events||[]).find(e=>String(e.id)===String(r.event_id)); return `<div class="drow"><span class="dval">${ev?ev.title:("Event #"+r.event_id)}${r.checked_in_at?' <span class="pill ok" style="font-size:9px;">attended</span>':''}</span><span class="dlab" style="min-width:auto;text-align:right;">${money(r.price_paid_cents)} · ${r.payment_status||"—"}</span></div>`; }).join("")}</div></div>`:"";
+  const myComps=completionsForPerson(p.id);
+  const transHtml=myComps.length?`<div class="evsec"><div class="evsec-h">CE transcript</div><div class="evsec-b">${myComps.map(c=>{ const ev=(DATA.events||[]).find(e=>String(e.id)===String(c.event_id)); return `<div class="drow"><span class="dval">${ev?ev.title:"CE activity"}${c.ce_hours?` · ${c.ce_hours} CE hrs`:""}</span><span class="dlab" style="min-width:auto;text-align:right;">${c.certificate_number||""}${c.issued_at?" · "+new Date(c.issued_at).toLocaleDateString():""}</span></div>`; }).join("")}</div></div>`:"";
   $("modalBody").innerHTML=`
     <h2 style="margin:0 0 8px;text-align:left;">${p.first_name} ${p.last_name}${p.credentials?", "+p.credentials:""}${p.title?` <span style="font-size:13px;color:var(--muted);font-weight:500;">· ${p.title}</span>`:""}</h2>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">${membershipChip(p)} ${certChip(p)} ${p.cert_interest?'<span class="pill gold">Interest</span>':''}${p.deceased?`<span class="pill" style="background:rgba(148,163,184,.25);">In memoriam · ${p.deceased}</span>`:''}</div>
@@ -2975,6 +3322,8 @@ function openContact(pid){
     ${sec("Membership",membership)}
     ${certHtml?sec("Certifications",certHtml):""}
     ${prog?sec("Progress toward "+CERT_LABEL[p.target_cert_level],prog):""}
+    ${transHtml}
+    ${regHtml}
     ${instrRecs.length?`<div class="evsec"><div class="evsec-h">Instructor</div><div class="evsec-b">${instrRows}${instrEndBtns}</div></div>`:""}
     ${precRec?`<div class="evsec"><div class="evsec-h">Preceptor</div><div class="evsec-b"><div class="drow"><span class="dlab">Status</span><span class="dval">${precRec.status==='certified'?'Certified preceptor':'In process'}${precRec.certified_date?" · "+precRec.certified_date:""}</span></div>${(precRec.colleges||[]).length?`<div class="drow"><span class="dlab">Schools</span><span class="dval">${precRec.colleges.map(c=>c.name).join(", ")}</span></div>`:""}<div class="drow"><span class="dlab">Interns</span><span class="dval">${precInterns.length?precInterns.map(i=>`${internNameLink(i)} — ${i.status==='past'?'completed':i.status}${internDateLabel(i)?" · "+internDateLabel(i):""}`).join("<br>"):"None yet"}</span></div></div></div>`:""}
     ${internSectionHtml}
